@@ -947,7 +947,7 @@ export const CalculatorTab: React.FC<CalculatorTabProps> = ({
               Konfigurasi Overhead &amp; PPN
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              Sesuai Perpres No. 12 Tahun 2021 Pasal 26, penyusunan HPS memperhitungkan keuntungan dan biaya overhead yang wajar (lazimnya 10%–15% untuk jasa konsultansi/konstruksi TI) serta PPN.
+              Sesuai Perpres No. 46 Tahun 2025 (memperbarui Perpres No. 12 Tahun 2021) dan Peraturan LKPP No. 3 Tahun 2026, penyusunan HPS memperhitungkan keuntungan dan biaya overhead yang wajar (lazimnya 10%–15% untuk jasa konsultansi/pengembangan TI) serta PPN.
             </p>
 
             <div className="space-y-5 mt-6">

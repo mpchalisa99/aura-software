@@ -4,7 +4,7 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import auditHandler from './api/audit';
 import assistantHandler from './api/assistant';
-import { DEFAULT_REGULATION_CONFIG } from './src/data/defaultRegulations';
+import regulationsHandler from './api/regulations';
 
 async function startServer() {
   const app = express();
@@ -12,13 +12,9 @@ async function startServer() {
 
   app.use(express.json({ limit: '2mb' }));
 
-  // Official Regulation & Tariff JSON Database Endpoint (Always Up-To-Date)
-  app.get('/api/regulations', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json({
-      ...DEFAULT_REGULATION_CONFIG,
-      lastUpdated: new Date().toISOString(),
-    });
+  // Live Regulation Verification & Grounded Official Legal Database Endpoint
+  app.all('/api/regulations', async (req, res) => {
+    await regulationsHandler(req, res);
   });
 
   // Serverless-compatible AI & Deterministic Audit Endpoint

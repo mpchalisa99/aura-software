@@ -1,17 +1,22 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   CheckCircle2,
+  ExternalLink,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Settings2,
+  ShieldAlert,
+  WifiOff,
 } from 'lucide-react';
 import { DEFAULT_REGULATION_CONFIG } from '../data/defaultRegulations';
 import {
   QualificationTier,
   RegulationConfigPayload,
+  RegulationVerificationInfo,
   RoleTariff,
   SyncStatus,
 } from '../types/aura';
@@ -21,6 +26,9 @@ interface RegulationTabProps {
   regulationConfig: RegulationConfigPayload;
   syncStatus: SyncStatus;
   endpointUrl: string;
+  verificationInfo: RegulationVerificationInfo;
+  hasPendingUpdate: boolean;
+  onApplyPendingRegulationUpdate: () => void;
   onUpdateRegulationConfig: (nextConfig: RegulationConfigPayload, status?: SyncStatus) => void;
   onOpenRadarModal: () => void;
 }
@@ -31,6 +39,9 @@ export const RegulationTab: React.FC<RegulationTabProps> = ({
   regulationConfig,
   syncStatus,
   endpointUrl,
+  verificationInfo,
+  hasPendingUpdate,
+  onApplyPendingRegulationUpdate,
   onUpdateRegulationConfig,
   onOpenRadarModal,
 }) => {
@@ -161,36 +172,186 @@ export const RegulationTab: React.FC<RegulationTabProps> = ({
           </div>
         </div>
 
-        {/* Active Regulation Reference List */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-5">
-          {regulationConfig.regulations.map((reg) => (
-            <div
-              key={reg.id}
-              className="bg-[#071224] border border-cyan-500/20 p-4 flex flex-col justify-between"
-            >
-              <div>
-                <div className="flex items-center justify-between gap-2 text-xs font-mono text-cyan-300">
-                  <span>{reg.code}</span>
-                  <span className="text-slate-400">
-                    {reg.category} · {reg.year}
+        {/* Verification Status Banner */}
+        <div className="mt-4 space-y-3">
+          {verificationInfo.state === 'CACHE_UNVERIFIED' && (
+            <div className="bg-amber-950/50 border border-amber-400/50 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs font-mono text-amber-200">
+              <div className="flex items-start gap-2">
+                <WifiOff className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold">MODE CACHE — BELUM DIVERIFIKASI ULANG</span>
+                  <span className="block text-[11px] text-amber-100/80 font-sans mt-0.5">
+                    {verificationInfo.warningMessage ||
+                      'Koneksi ke server verifikasi /api/regulations belum tersedia. Menampilkan cache lokal terakhir tanpa mengklaim status terbaru.'}{' '}
+                    Sinkronisasi terakhir: {formatTimestampID(regulationConfig.lastUpdated)}.
                   </span>
                 </div>
-                <h3 className="text-sm font-display font-semibold text-white mt-1.5">
-                  {reg.title}
-                </h3>
-                <p className="text-xs text-slate-300 mt-2 leading-relaxed">
-                  {reg.summary}
-                </p>
               </div>
-              <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[11px] font-mono text-slate-400">
-                <span>Penerbit: {reg.issuer}</span>
-                <span className="flex items-center gap-1 text-emerald-400">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Rujukan Aktif
-                </span>
+              <button
+                type="button"
+                onClick={onOpenRadarModal}
+                className="px-3 py-1.5 text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-slate-950 whitespace-nowrap shrink-0"
+              >
+                Coba Verifikasi Ulang
+              </button>
+            </div>
+          )}
+
+          {verificationInfo.hasNewerRegulations && (
+            <div className="bg-rose-950/45 border border-rose-400/55 p-4 space-y-2.5 text-xs">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-mono font-bold text-rose-300">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>TERDETEKSI PEMBARUAN / PERUBAHAN STATUS REGULASI RESMI</span>
+                </div>
+                {hasPendingUpdate && (
+                  <button
+                    type="button"
+                    onClick={onApplyPendingRegulationUpdate}
+                    className="px-3.5 py-1.5 text-xs font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 whitespace-nowrap shrink-0"
+                  >
+                    PERBARUI ACUAN REGULASI
+                  </button>
+                )}
+              </div>
+              <div className="space-y-1.5">
+                {verificationInfo.changeAlerts.map((alert) => (
+                  <div
+                    key={alert.id}
+                    className="bg-[#081224] border border-rose-500/30 p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div>
+                      <span className="font-mono text-[11px] text-amber-300">
+                        {alert.previousCode} → {alert.latestCode} ({alert.status})
+                      </span>
+                      <p className="text-[11px] text-slate-300 mt-0.5">{alert.summary}</p>
+                    </div>
+                    <a
+                      href={alert.sourceUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-1 text-[11px] font-mono text-cyan-300 hover:text-white underline underline-offset-2 whitespace-nowrap shrink-0"
+                    >
+                      <span>Sumber Resmi</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                ))}
               </div>
             </div>
-          ))}
+          )}
+
+          {verificationInfo.state === 'VERIFIED_LIVE' && (
+            <div className="bg-emerald-950/35 border border-emerald-400/40 p-3 flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-emerald-200">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{verificationInfo.headlineBadge}</span>
+              </div>
+              <span className="text-[11px] text-emerald-100/80">
+                Metode:{' '}
+                {verificationInfo.verifiedBy === 'GEMINI_SEARCH_GROUNDING'
+                  ? `Google Search Grounding (${verificationInfo.modelUsed || 'gemini-2.5-flash'})`
+                  : 'Registri Server Terverifikasi'}
+              </span>
+            </div>
+          )}
         </div>
+
+        {/* Active & Historical Regulation Reference List */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-5">
+          {regulationConfig.regulations.map((reg) => {
+            const status = reg.status || (reg.active ? 'BERLAKU' : 'DICABUT');
+            const badgeStyle =
+              status === 'BERLAKU'
+                ? 'border-emerald-400/45 bg-emerald-950/50 text-emerald-300'
+                : status === 'DIUBAH'
+                ? 'border-amber-400/45 bg-amber-950/50 text-amber-300'
+                : 'border-rose-400/45 bg-rose-950/50 text-rose-300';
+
+            return (
+              <div
+                key={reg.id}
+                className={`border p-4 flex flex-col justify-between ${
+                  status === 'BERLAKU'
+                    ? 'bg-[#071224] border-cyan-500/25'
+                    : 'bg-[#0b101d] border-slate-700/70 opacity-90'
+                }`}
+              >
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                    <span className={status === 'BERLAKU' ? 'text-cyan-300 font-semibold' : 'text-slate-300 line-through'}>
+                      {reg.code}
+                    </span>
+                    <span className={`px-2 py-0.5 text-[10px] font-bold border ${badgeStyle}`}>
+                      {status}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-400 mt-1">
+                    {reg.category} · {reg.year}
+                    {reg.enactedDate && ` · Penetapan: ${reg.enactedDate}`}
+                    {reg.effectiveDate && ` · Berlaku: ${reg.effectiveDate}`}
+                  </div>
+                  <h3 className="text-sm font-display font-semibold text-white mt-1.5">
+                    {reg.title}
+                  </h3>
+                  <p className="text-xs text-slate-300 mt-2 leading-relaxed">
+                    {reg.summary}
+                  </p>
+                  {reg.supersededBy && (
+                    <div className="mt-2 flex items-center gap-1.5 text-[11px] font-mono text-amber-300">
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                      <span>Diperbarui/digantikan oleh: {reg.supersededBy}</span>
+                    </div>
+                  )}
+                  {reg.legalBasisNote && (
+                    <div className="mt-1.5 text-[10px] font-mono text-cyan-300/80">
+                      Catatan: {reg.legalBasisNote}
+                    </div>
+                  )}
+                </div>
+                <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+                  <span className="truncate">Penerbit: {reg.issuer}</span>
+                  {reg.sourceUrl ? (
+                    <a
+                      href={reg.sourceUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-1 text-cyan-300 hover:text-amber-300 underline underline-offset-2 shrink-0"
+                    >
+                      <span>Buka Dokumen Resmi</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  ) : (
+                    <span className="text-slate-500">Tanpa tautan eksternal</span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Grounded Official Web Citations (from live Google Search Grounding) */}
+        {verificationInfo.groundedSources.length > 0 && (
+          <div className="mt-5 pt-4 border-t border-cyan-500/20 space-y-2">
+            <div className="text-[11px] font-mono text-cyan-300 font-semibold">
+              SITASI SUMBER RESMI HASIL VERIFIKASI GOOGLE SEARCH GROUNDING ({verificationInfo.groundedSources.length}):
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {verificationInfo.groundedSources.map((src) => (
+                <a
+                  key={src.url}
+                  href={src.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono bg-[#050c18] hover:bg-cyan-950/50 border border-cyan-500/30 text-cyan-200 transition-colors"
+                >
+                  <span className="truncate max-w-[260px]">{src.title}</span>
+                  <ExternalLink className="w-3 h-3 shrink-0" />
+                </a>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 2. Master Table of Standard Man-Month Tariffs */}

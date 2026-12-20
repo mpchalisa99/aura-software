@@ -970,7 +970,7 @@ export function normalizeDraftEstimate(
 
 /**
  * Generates a rich, sharply contrasted 4-Tier deterministic architectural estimate
- * using the active regulationConfig billing rates (REG-PBJ-2026.04) and returns both
+ * using the active regulationConfig billing rates (REG-PBJ-2026.09) and returns both
  * an architectural rationale reply and a fully compliant DraftEstimatePayload.
  */
 export function generateDeterministicArchitecturalEstimate(
@@ -1225,7 +1225,7 @@ export function generateDeterministicArchitecturalEstimate(
         unitPrice: 16500000,
         notes: domainCtx.hasSdmConstraintOrToT
           ? 'Penguatan kapasitas SDM internal Satker untuk kemandirian operasional pasca serah terima'
-          : 'Acuan SBM Kemenkeu TA 2026',
+          : 'Acuan SBM PMK 32/2025 & PMK 54/2026',
       },
       {
         category: 'SLA & Pemeliharaan',
@@ -1404,7 +1404,7 @@ export function generateDeterministicArchitecturalEstimate(
         quantity: domainCtx.hasSdmConstraintOrToT ? 3 : 2,
         unit: 'Kegiatan',
         unitPrice: 16500000,
-        notes: 'Acuan SBM Kemenkeu TA 2026 termasuk pendampingan alih pengetahuan',
+        notes: 'Acuan SBM PMK 32/2025 & PMK 54/2026 termasuk pendampingan alih pengetahuan',
       },
       {
         category: 'SLA & Pemeliharaan',
@@ -1764,7 +1764,7 @@ export function generateDeterministicArchitecturalEstimate(
 
     rationaleBody = isSim
       ? `• **Penalaran SDM & Kelangkaan Keahlian**: Pengembangan perangkat lunak simulator pesawat tempur membutuhkan **tenaga ahli spesialis sangat langka** (fisika komputasi aerodinamika, arsitektur simulasi real-time deterministik, antarmuka avionik MIL-STD-1553/ARINC-429, serta pengujian kelaikan terbang). Karena kurva belajar domain militer sangat curam dan ketersediaan SDM tersertifikasi terbatas, struktur tim diisi kualifikasi **Senior hingga Lead / Principal** dengan durasi integrasi & pengujian Hardware-in-the-Loop (HIL) yang lebih panjang (${duration} bulan), plus 2 *Technical Writer & Trainer* untuk Transfer Teknologi (ToT) ke teknisi internal.\n` +
-        `• **Penalaran Faktor Impor, Lisensi OEM & Domain Khusus**: Lonjakan biaya pada simulator pesawat tempur **bukan disebabkan oleh sekadar menulis lebih banyak baris kode**, melainkan dipicu oleh struktur rantai pasok komponen impor/OEM khusus: lisensi OEM *Physics/Flight Dynamics SDK*, lisensi OEM *Visualisasi 3D/Image Generator & Terrain Militer*, hak kekayaan intelektual (IP) model pesawat, *gateway* perangkat keras kokpit (HIL), sertifikasi kelaikan militer, serta dukungan *on-site specialist*. (Catatan kepatuhan Perpres 12/2021: seluruh komponen lisensi OEM/impor diwajibkan melampirkan *Principal Quote* / survei harga pasar resmi).`
+        `• **Penalaran Faktor Impor, Lisensi OEM & Domain Khusus**: Lonjakan biaya pada simulator pesawat tempur **bukan disebabkan oleh sekadar menulis lebih banyak baris kode**, melainkan dipicu oleh struktur rantai pasok komponen impor/OEM khusus: lisensi OEM *Physics/Flight Dynamics SDK*, lisensi OEM *Visualisasi 3D/Image Generator & Terrain Militer*, hak kekayaan intelektual (IP) model pesawat, *gateway* perangkat keras kokpit (HIL), sertifikasi kelaikan militer, serta dukungan *on-site specialist*. (Catatan kepatuhan Perpres 46/2025 & Perlem LKPP 3/2026: seluruh komponen lisensi OEM/impor diwajibkan melampirkan *Principal Quote* / survei harga pasar resmi).`
       : `• **Penalaran SDM & Kelangkaan Keahlian**: Sistem komando pertahanan siber & C4ISR membutuhkan SDM spesialis langka (arsitek sistem terdistribusi *air-gapped*, rekayasa *sensor fusion* multi-radar, *AI Threat Detection*, dan auditor kriptografi) berkualifikasi **Senior hingga Lead / Principal**. Kurva belajar domain pertahanan dan fase uji integrasi/red-teaming menuntut durasi matang (${duration} bulan) dengan rasio manajerial tetap ramping, disertai alokasi Transfer Teknologi lintas Lanud.\n` +
         `• **Penalaran Faktor Impor, Lisensi OEM & Domain Khusus**: Berbeda jauh dengan aplikasi portal open-source lokal, struktur biaya dipengaruhi lisensi enterprise/OEM *sensor fusion* & *tactical GIS militer*, modul kriptografi perangkat keras (HSM), *gateway* protokol radar khusus, klaster bare-metal/GPU *air-gapped*, serta sertifikasi kelaikan siber independen (BSSN/ITSec).`;
   }
@@ -1784,7 +1784,7 @@ Rantai Pasok: ${draft.supplyChainProfile}
 
 ${rationaleBody}
 
-Ringkasan Deterministik (Acuan ${activeConfig.version} · Perpres 12/2021 · SBM/INKINDO 2026):
+Ringkasan Deterministik (Acuan ${activeConfig.version} · Perpres 46/2025 · LKPP 3/2026 · PMK 32/2025–54/2026):
 • Durasi & Skema: ${draft.durationMonths} Bulan · ${draft.procurementScheme}
 • Komposisi Tim: ${summary.totalPersonnelHeadcount} Tenaga Ahli (${formatNumberID(summary.totalManMonths, 1)} OB) → ${formatIDR(summary.totalPersonnelCost)}
 • Biaya Non-Personel: ${draft.nonPersonnel.length} Komponen → ${formatIDR(summary.totalNonPersonnelCost)}

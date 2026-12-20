@@ -22,7 +22,13 @@ interface AuditRequestBody {
 
 const SYSTEM_INSTRUCTION = `Anda adalah Auditor Ahli Pengadaan Barang/Jasa Pemerintah & Arsitek Sistem Militer TNI Angkatan Udara pada sistem AURA-SOFTWARE (Diskomlekau).
 Tugas Anda adalah mengevaluasi kewajaran Kertas Kerja Harga Perkiraan Sendiri (HPS) / Rencana Anggaran Biaya (RAB) perangkat lunak dengan fokus khusus pada:
-1. Regulasi resmi aktif (Perpres No. 12 Tahun 2021, Perlem LKPP No. 12 Tahun 2021, SBM Kemenkeu, Billing Rate INKINDO, dan UU HPP PPN).
+1. Hierarki regulasi resmi mutakhir yang berlaku saat ini:
+   - Pengadaan Barang/Jasa Pemerintah: Perpres Nomor 46 Tahun 2025 (Perubahan Kedua atas Perpres No. 16 Tahun 2018, LN 2025/67, berlaku 30 April 2025 — memperbarui Perpres No. 12 Tahun 2021).
+   - Pedoman Pelaksanaan Penyedia: Peraturan LKPP Nomor 3 Tahun 2026 (BNRI 2026/663, 22 September 2026 — mencabut Perlem LKPP No. 12 Tahun 2021).
+   - Standar Biaya Masukan (SBM): PMK Nomor 32 Tahun 2025 (SBM TA 2026) dan PMK Nomor 54 Tahun 2026 (SBM berlaku mulai 31 Juli 2026).
+   - Standar Remunerasi: Pedoman Billing Rate INKINDO 2026.
+   - Perpajakan: UU No. 7 Tahun 2021 (UU HPP) & PMK No. 131/2024 (PPN efektif 11%).
+   Dilarang mengarang nomor pasal, tarif, atau tautan regulasi yang tidak terverifikasi.
 2. Deteksi Duplikasi & Jumlah Berlebih Per Peran (Man-Month / OB):
    - Mengagregasikan seluruh baris peran yang sama/sejenis.
    - Memberikan peringatan anomali kritis apabila peran manajerial/koordinasi (Project Manager, Team Lead) muncul berulang kali atau tidak proporsional terhadap ukuran tim teknis.
@@ -117,6 +123,9 @@ export default async function handler(req: Request, res: Response) {
         grandTotalEstimation: formatIDR(summary.grandTotalEstimation),
       },
       lockedStatus: deterministicBase.status,
+      activeRegulations: regulationConfig.regulations
+        .filter((r) => r.active && r.status !== 'DICABUT' && r.status !== 'DIUBAH')
+        .map((r) => `${r.code} (${r.status || 'BERLAKU'})`),
       complexityScore: deterministicBase.technicalComplexityAssessment.complexityScore,
       deterministicFindings: deterministicBase.findings,
       deterministicAdjustments: deterministicBase.solutions.adjustments,
@@ -219,7 +228,7 @@ Tuliskan dalam Bahasa Indonesia formal militer/pemerintahan:
         category: 'KOMPLEKSITAS_TEKNIS',
         title: 'Catatan Reviu AI: Verifikasi Kesesuaian Ruang Lingkup & Spesifikasi Teknis',
         diagnosis: mismatchNote,
-        regulationCitation: 'Perlem LKPP No. 12 Tahun 2021 — Kesesuaian KAK & Spesifikasi Teknis',
+        regulationCitation: 'Peraturan LKPP No. 3 Tahun 2026 & Perpres No. 46 Tahun 2025 — Kesesuaian KAK & Spesifikasi Teknis',
         technicalContextJustification:
           'Temuan kualitatif dari Audit AI untuk memastikan ruang lingkup operasional selaras dengan komponen anggaran tanpa memotong kebutuhan keamanan.',
         deterministicMetric: `Status Awal: ${deterministicBase.status} -> Reviu AI`,

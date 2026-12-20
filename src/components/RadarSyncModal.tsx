@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Globe, RefreshCw, RotateCcw, ShieldAlert, Wifi, WifiOff, X } from 'lucide-react';
 import { DEFAULT_REGULATION_CONFIG, DEFAULT_REMOTE_ENDPOINT } from '../data/defaultRegulations';
-import { RegulationConfigPayload, SyncStatus } from '../types/aura';
+import {
+  RegulationConfigPayload,
+  RegulationVerificationInfo,
+  SyncStatus,
+} from '../types/aura';
 import { formatTimestampID, validateRegulationPayload } from '../utils/formatters';
 
 interface RadarSyncModalProps {
@@ -11,7 +15,12 @@ interface RadarSyncModalProps {
   onSaveEndpointUrl: (url: string) => void;
   currentConfig: RegulationConfigPayload;
   syncStatus: SyncStatus;
-  onApplySyncedConfig: (newConfig: RegulationConfigPayload, status: SyncStatus, message: string) => void;
+  onApplySyncedConfig: (
+    newConfig: RegulationConfigPayload,
+    status: SyncStatus,
+    message: string,
+    verification?: RegulationVerificationInfo
+  ) => void;
   autoStartSync?: boolean;
 }
 
@@ -29,7 +38,7 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
   const [isScanning, setIsScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState(0);
   const [scanLog, setScanLog] = useState<string[]>([
-    'Sistem siap melakukan sinkronisasi tabel tarif & regulasi.',
+    'Sistem siap melakukan verifikasi regulasi resmi & tabel tarif terbaru.',
   ]);
   const [customJsonText, setCustomJsonText] = useState('');
   const [showJsonEditor, setShowJsonEditor] = useState(false);
@@ -49,28 +58,45 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
 
   const handleExecuteSync = async () => {
     setIsScanning(true);
-    setScanProgress(12);
+    setScanProgress(15);
     setJsonError(null);
+    const activeCodes = currentConfig.regulations
+      .filter((r) => r.active)
+      .map((r) => r.code);
+
     setScanLog([
-      `Menghubungi endpoint konfigurasi: ${urlInput}`,
-      'Memeriksa integritas skema JSON (Perpres, LKPP, SBM, INKINDO)...',
+      `Menghubungi endpoint verifikasi regulasi: ${urlInput}`,
+      'Memeriksa status hukum resmi (Perpres 46/2025, Perlem LKPP 3/2026, PMK 32/2025 & PMK 54/2026)...',
     ]);
 
-    await new Promise((r) => setTimeout(r, 450));
-    setScanProgress(48);
+    setScanProgress(45);
 
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 2800);
+      const timeout = setTimeout(() => controller.abort(), 11000);
 
-      let fetchedData: unknown = null;
+      let fetchedData: (Record<string, unknown> & { verification?: RegulationVerificationInfo }) | null = null;
       let usedRemote = false;
 
       try {
-        const response = await fetch(urlInput, {
-          signal: controller.signal,
-          headers: { Accept: 'application/json' },
-        });
+        const isApiReg = urlInput.includes('/api/regulations');
+        const response = await fetch(
+          isApiReg ? `${urlInput}${urlInput.includes('?') ? '&' : '?'}force=1` : urlInput,
+          {
+            method: isApiReg ? 'POST' : 'GET',
+            signal: controller.signal,
+            headers: isApiReg
+              ? { 'Content-Type': 'application/json', Accept: 'application/json' }
+              : { Accept: 'application/json' },
+            body: isApiReg
+              ? JSON.stringify({
+                  currentVersion: currentConfig.version,
+                  activeCodes,
+                  force: true,
+                })
+              : undefined,
+          }
+        );
         clearTimeout(timeout);
         if (response.ok) {
           fetchedData = await response.json();
@@ -81,63 +107,94 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
         usedRemote = false;
       }
 
-      setScanProgress(78);
-      await new Promise((r) => setTimeout(r, 400));
+      setScanProgress(82);
 
       if (usedRemote && fetchedData) {
         const validation = validateRegulationPayload(fetchedData);
         if (validation.valid && validation.payload) {
+          const verification = fetchedData.verification;
+          const verifiedAt = verification?.lastVerifiedAt || new Date().toISOString();
           const updatedPayload: RegulationConfigPayload = {
             ...validation.payload,
-            lastUpdated: new Date().toISOString(),
+            lastUpdated: verifiedAt,
+            lastVerifiedAt: verifiedAt,
+            verificationSource: verification?.verifiedBy || 'SERVER_REGISTRY',
+            groundedSources: verification?.groundedSources || [],
           };
           setScanProgress(100);
           setScanLog((prev) => [
             ...prev,
-            `Respons JSON jarak jauh diterima & tervalidasi (${updatedPayload.roleTariffs.length} peran, ${updatedPayload.regulations.length} regulasi).`,
-            'Data disimpan ke localStorage dengan status SYNCED.',
+            `Verifikasi selesai: ${updatedPayload.version} (${updatedPayload.regulations.length} regulasi, ${updatedPayload.roleTariffs.length} tarif peran).`,
+            verification?.verifiedBy === 'GEMINI_SEARCH_GROUNDING'
+              ? `Google Search Grounding aktif (${verification.groundedSources.length} sumber resmi terverifikasi).`
+              : verification?.warningMessage || 'Registri hukum mutakhir server berhasil dimuat.',
+            `Waktu cek terakhir: ${formatTimestampID(verifiedAt)}`,
           ]);
+          const remainingAlerts = verification
+            ? verification.changeAlerts.filter(
+                (alert) =>
+                  !updatedPayload.regulations.some(
+                    (r) =>
+                      r.active &&
+                      r.code.toLowerCase().includes(alert.latestCode.toLowerCase())
+                  )
+              )
+            : [];
+          const hasRemaining = remainingAlerts.length > 0;
+          const resolvedVerification: RegulationVerificationInfo | undefined = verification
+            ? {
+                ...verification,
+                state: hasRemaining ? 'UPDATE_AVAILABLE' : 'VERIFIED_LIVE',
+                hasNewerRegulations: hasRemaining,
+                changeAlerts: remainingAlerts,
+                headlineBadge: hasRemaining
+                  ? verification.headlineBadge
+                  : `${verification.verifiedBy === 'GEMINI_SEARCH_GROUNDING' ? 'REGULASI TERVERIFIKASI' : 'REGULASI ACUAN SERVER'}: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(verifiedAt)}`,
+              }
+            : undefined;
           onApplySyncedConfig(
             updatedPayload,
             'SYNCED',
-            `Berhasil sinkronisasi dari endpoint (${updatedPayload.version})`
+            verification?.hasNewerRegulations
+              ? `Pembaruan regulasi diterapkan (${updatedPayload.version}).`
+              : `Regulasi terverifikasi (${updatedPayload.version})`,
+            resolvedVerification
           );
           setIsScanning(false);
           return;
         } else {
           setScanLog((prev) => [
             ...prev,
-            `Validasi JSON jarak jauh gagal: ${validation.error}. Beralih ke verifikasi repositori lokal terenkripsi...`,
+            `Validasi JSON jarak jauh gagal: ${validation.error}. Mempertahankan cache lokal tanpa klaim terbaru.`,
           ]);
         }
       }
 
-      // Fallback / verified built-in synchronization so offline or default endpoint always succeeds cleanly
-      const refreshedConfig: RegulationConfigPayload = {
-        ...currentConfig,
-        lastUpdated: new Date().toISOString(),
+      // Honest offline fallback — never claim latest verified status when unreachable
+      const cacheInfo: RegulationVerificationInfo = {
+        state: 'CACHE_UNVERIFIED',
+        lastVerifiedAt: currentConfig.lastVerifiedAt || null,
+        verifiedBy: 'LOCAL_CACHE',
+        headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG | Sync Terakhir: ${formatTimestampID(currentConfig.lastUpdated)}`,
+        hasNewerRegulations: false,
+        changeAlerts: [],
+        groundedSources: currentConfig.groundedSources || [],
+        warningMessage: 'Endpoint verifikasi tidak terjangkau atau timeout. Menggunakan cache lokal terakhir.',
       };
-      const fallbackValidation = validateRegulationPayload(refreshedConfig);
 
       setScanProgress(100);
-      if (fallbackValidation.valid && fallbackValidation.payload) {
-        const isDefaultEndpoint = urlInput === DEFAULT_REMOTE_ENDPOINT;
-        const nextStatus: SyncStatus = isDefaultEndpoint ? 'SYNCED' : 'OFFLINE CACHE';
-        setScanLog((prev) => [
-          ...prev,
-          isDefaultEndpoint
-            ? `Sinkronisasi saluran standar Diskomlekau (${refreshedConfig.version}) terverifikasi.`
-            : 'Endpoint eksternal tidak terjangkau (CORS/Offline). Menggunakan cache lokal tervalidasi.',
-          `Stempel waktu diperbarui: ${formatTimestampID(refreshedConfig.lastUpdated)}`,
-        ]);
-        onApplySyncedConfig(
-          refreshedConfig,
-          nextStatus,
-          isDefaultEndpoint
-            ? `Sinkronisasi tabel tarif ${refreshedConfig.version} berhasil`
-            : 'Menggunakan Offline Cache Tervalidasi'
-        );
-      }
+      setScanLog((prev) => [
+        ...prev,
+        'Endpoint tidak terjangkau (timeout/offline).',
+        'MODE CACHE — BELUM DIVERIFIKASI ULANG.',
+        `Menampilkan cache tersimpan terakhir: ${formatTimestampID(currentConfig.lastUpdated)}`,
+      ]);
+      onApplySyncedConfig(
+        currentConfig,
+        'OFFLINE CACHE',
+        'MODE CACHE — BELUM DIVERIFIKASI ULANG (koneksi gagal).',
+        cacheInfo
+      );
     } finally {
       setIsScanning(false);
     }
@@ -156,7 +213,7 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
         ...validation.payload,
         lastUpdated: new Date().toISOString(),
       };
-      onApplySyncedConfig(nextPayload, 'SYNCED', `Konfigurasi JSON kustom (${nextPayload.version}) diterapkan`);
+      onApplySyncedConfig(nextPayload, 'CUSTOM OVERRIDE', `Konfigurasi JSON kustom (${nextPayload.version}) diterapkan`);
       setShowJsonEditor(false);
     } catch (e) {
       setJsonError(`Kesalahan sintaks JSON: ${(e as Error).message}`);
@@ -170,9 +227,13 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
     };
     onSaveEndpointUrl(DEFAULT_REMOTE_ENDPOINT);
     setUrlInput(DEFAULT_REMOTE_ENDPOINT);
-    onApplySyncedConfig(resetPayload, 'SYNCED', 'Tabel regulasi & tarif dikembalikan ke standar bawaan TA 2026');
+    onApplySyncedConfig(
+      resetPayload,
+      'SYNCED',
+      'Tabel regulasi dikembalikan ke basis Perpres 46/2025, Perlem LKPP 3/2026 & PMK 32/2025–54/2026'
+    );
     setScanLog([
-      'Data dikembalikan ke seed bawaan (DEFAULT_REGULATION_CONFIG).',
+      'Data dikembalikan ke basis regulasi terbaru (DEFAULT_REGULATION_CONFIG).',
       `Versi aktif: ${resetPayload.version}`,
     ]);
   };

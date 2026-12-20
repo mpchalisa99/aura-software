@@ -10,6 +10,8 @@ export interface RoleTariff {
   description: string;
 }
 
+export type RegulationLegalStatus = 'BERLAKU' | 'DIUBAH' | 'DICABUT';
+
 export interface RegulationReference {
   id: string;
   code: string;
@@ -19,6 +21,47 @@ export interface RegulationReference {
   category: 'Perpres' | 'LKPP' | 'SBM Kemenkeu' | 'Standar Industri' | 'Perpajakan';
   summary: string;
   active: boolean;
+  enactedDate?: string;
+  effectiveDate?: string;
+  status?: RegulationLegalStatus;
+  sourceUrl?: string;
+  legalBasisNote?: string;
+  supersededBy?: string;
+}
+
+export interface GroundedSourceLink {
+  title: string;
+  url: string;
+}
+
+export interface RegulationChangeAlert {
+  id: string;
+  previousCode: string;
+  latestCode: string;
+  title: string;
+  status: RegulationLegalStatus;
+  enactedDate: string;
+  effectiveDate: string;
+  summary: string;
+  sourceUrl: string;
+}
+
+export type RegulationVerificationState =
+  | 'VERIFYING'
+  | 'VERIFIED_LIVE'
+  | 'UPDATE_AVAILABLE'
+  | 'CACHE_UNVERIFIED';
+
+export interface RegulationVerificationInfo {
+  state: RegulationVerificationState;
+  lastVerifiedAt: string | null;
+  verifiedBy: 'GEMINI_SEARCH_GROUNDING' | 'SERVER_REGISTRY' | 'LOCAL_CACHE';
+  modelUsed?: string;
+  headlineBadge: string;
+  hasNewerRegulations: boolean;
+  changeAlerts: RegulationChangeAlert[];
+  groundedSources: GroundedSourceLink[];
+  warningMessage?: string;
 }
 
 export interface NonPersonnelStandard {
@@ -39,6 +82,9 @@ export interface RegulationConfigPayload {
   regulations: RegulationReference[];
   roleTariffs: RoleTariff[];
   nonPersonnelStandards: NonPersonnelStandard[];
+  lastVerifiedAt?: string;
+  verificationSource?: 'GEMINI_SEARCH_GROUNDING' | 'SERVER_REGISTRY' | 'LOCAL_CACHE';
+  groundedSources?: GroundedSourceLink[];
 }
 
 export type ProcurementScheme =
