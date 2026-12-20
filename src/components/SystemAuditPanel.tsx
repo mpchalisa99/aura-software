@@ -82,7 +82,7 @@ export const SystemAuditPanel: React.FC<SystemAuditPanelProps> = ({
         const nextReport = data as AuditReportResult;
         onUpdateAuditReport(nextReport);
         setAiStatusNotice(
-          `Analisis Audit AI Server (${nextReport.modelUsed || 'gemini-2.5-flash'}) selesai · Status: ${nextReport.status}.`
+          `Analisis Audit AI Server (${nextReport.modelUsed || 'gemini-3.5-flash-lite'}) selesai · Status: ${nextReport.status}.`
         );
       } else if (data && data.fallbackReport) {
         const fallbackRep = data.fallbackReport as AuditReportResult;

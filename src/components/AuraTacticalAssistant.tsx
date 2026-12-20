@@ -143,7 +143,7 @@ export const AuraTacticalAssistant: React.FC<AuraTacticalAssistantProps> = ({
           timestamp: new Date().toISOString(),
           reply: data.reply,
           source: data.source || 'AI_SERVER',
-          modelUsed: data.modelUsed || 'gemini-2.5-flash',
+          modelUsed: data.modelUsed || 'gemini-3.5-flash-lite',
           draftEstimate: normalizedDraft,
         };
         setMessages((prev) => [...prev, assistantMsg]);
@@ -199,7 +199,7 @@ export const AuraTacticalAssistant: React.FC<AuraTacticalAssistantProps> = ({
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
               </div>
               <p className="text-[11px] text-slate-400 font-mono truncate">
-                4-Tier Architectural Intelligence · Model: gemini-2.5-flash · Regulasi:{' '}
+                4-Tier Architectural Intelligence · Model: gemini-3.5-flash-lite · Regulasi:{' '}
                 {regulationConfig.version}
               </p>
             </div>

@@ -74,18 +74,23 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
 
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 15500);
+      const timeout = setTimeout(() => controller.abort(), 30000);
 
       let fetchedData:
         | (Record<string, unknown> & {
             verified?: boolean;
+            liveVerified?: boolean;
             reason?: RegulationReasonCode;
+            modelUsed?: string;
+            attemptedModels?: string[];
             lastVerifiedAt?: string | null;
             verification?: RegulationVerificationInfo;
           })
         | null = null;
       let reasonCode: RegulationReasonCode = 'NETWORK_ERR';
       let failureDetail = 'Endpoint verifikasi tidak terjangkau atau timeout.';
+      let attemptedModelsList: string[] = [];
+      let lastModelTried: string | undefined;
 
       try {
         const isApiReg = urlInput.includes('/api/regulations');
@@ -124,7 +129,7 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
           (err.name === 'AbortError' || err.message.toLowerCase().includes('abort'))
         ) {
           reasonCode = 'TIMEOUT';
-          failureDetail = 'Permintaan verifikasi melewati batas waktu (TIMEOUT).';
+          failureDetail = 'Permintaan verifikasi melewati batas waktu 30 detik (TIMEOUT).';
         } else {
           reasonCode = 'NETWORK_ERR';
           failureDetail = 'Gagal menjangkau jaringan atau endpoint.';
@@ -140,11 +145,16 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
         if (validation.valid && validation.payload) {
           const verification = fetchedData.verification;
           const isVerifiedLive =
+            fetchedData.liveVerified === true ||
             fetchedData.verified === true ||
-            (verification?.verified === true &&
+            (verification?.liveVerified === true &&
               verification.verifiedBy === 'GEMINI_SEARCH_GROUNDING');
           const serverReason: RegulationReasonCode =
-            fetchedData.reason || verification?.reasonCode || (isVerifiedLive ? 'OK' : 'GROUNDING_ERROR');
+            fetchedData.reason ||
+            verification?.reasonCode ||
+            (isVerifiedLive ? 'OK' : 'GROUNDING_UNAVAILABLE');
+          attemptedModelsList = fetchedData.attemptedModels || verification?.attemptedModels || [];
+          lastModelTried = fetchedData.modelUsed || verification?.modelUsed;
 
           if (isVerifiedLive) {
             const verifiedAt =
@@ -172,7 +182,10 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
                   ...verification,
                   state: hasRemaining ? 'UPDATE_AVAILABLE' : 'VERIFIED_LIVE',
                   verified: true,
+                  liveVerified: true,
                   reasonCode: 'OK',
+                  modelUsed: lastModelTried,
+                  attemptedModels: attemptedModelsList,
                   lastVerifiedAt: verifiedAt,
                   hasNewerRegulations: hasRemaining,
                   changeAlerts: remainingAlerts,
@@ -185,7 +198,7 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
             setScanProgress(100);
             setScanLog((prev) => [
               ...prev,
-              `Verifikasi live sukses: ${updatedPayload.version} (${updatedPayload.regulations.length} regulasi, ${updatedPayload.roleTariffs.length} tarif peran).`,
+              `Verifikasi live sukses via ${lastModelTried || 'gemini-3.5-flash-lite'}: ${updatedPayload.version} (${updatedPayload.regulations.length} regulasi, ${updatedPayload.roleTariffs.length} tarif peran).`,
               `Google Search Grounding aktif (${verification?.groundedSources.length || 0} sumber resmi terverifikasi).`,
               `Waktu verifikasi: ${formatTimestampID(verifiedAt)}`,
             ]);
@@ -213,7 +226,10 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
       const cacheInfo: RegulationVerificationInfo = {
         state: 'CACHE_UNVERIFIED',
         verified: false,
+        liveVerified: false,
         reasonCode,
+        modelUsed: lastModelTried,
+        attemptedModels: attemptedModelsList,
         lastVerifiedAt: currentConfig.lastVerifiedAt || null,
         verifiedBy: 'LOCAL_CACHE',
         headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG (${reasonCode})`,
@@ -227,7 +243,10 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
       setScanLog((prev) => [
         ...prev,
         `Gagal verifikasi live [${reasonCode}]: ${failureDetail}`,
-        'MODE CACHE — BELUM DIVERIFIKASI ULANG (timestamp tidak diubah).',
+        ...(attemptedModelsList.length > 0
+          ? [`Urutan model yang dicoba: ${attemptedModelsList.join(' → ')}`]
+          : []),
+        'MODE CACHE — BELUM DIVERIFIKASI ULANG (snapshot & timestamp tidak diubah).',
       ]);
       onApplySyncedConfig(
         currentConfig,

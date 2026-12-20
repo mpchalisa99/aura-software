@@ -15,6 +15,7 @@ import {
   normalizeDraftEstimate,
 } from '../src/utils/architecturalEstimator';
 import { formatIDR, formatNumberID } from '../src/utils/formatters';
+import { getGeminiModelCandidates, isModelNotFoundError } from './_geminiConfig';
 
 interface AssistantRequestBody {
   message?: string;
@@ -246,39 +247,43 @@ Indikasi awal klasifikasi & konteks domain strategis:
 - Kebutuhan Pendampingan / Transfer Teknologi Internal: ${domainHint.hasSdmConstraintOrToT ? 'YA (wajib sertakan porsi role-tw & kegiatan ToT proporsional tanpa membengkakkan headcount)' : 'Standar sesuai Tier'}
 Pastikan estimasi, komposisi peran, non-personel (termasuk komponen OEM/impor bila relevan), dan narasi "reply" benar-benar selaras serta konsisten dengan tabel regulasi aktif.`;
 
-    let activeModelName = 'gemini-2.5-flash';
+    const modelCandidates = getGeminiModelCandidates();
+    const attemptedModels: string[] = [];
+    let activeModelName = modelCandidates[0];
     let responseText = '';
+    let lastError: unknown = null;
 
-    try {
-      const geminiRes = await withTimeout(
-        ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: userPrompt,
-          config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
-            temperature: 0.2,
-            responseMimeType: 'application/json',
-            responseSchema,
-          },
-        }),
-        9200
-      );
-      responseText = geminiRes.text || '';
-    } catch {
-      activeModelName = 'gemini-4-hydrogen';
-      const fallbackRes = await withTimeout(
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: userPrompt,
-          config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
-            responseMimeType: 'application/json',
-            responseSchema,
-          },
-        }),
-        5500
-      );
-      responseText = fallbackRes.text || '';
+    for (const candidateModel of modelCandidates) {
+      attemptedModels.push(candidateModel);
+      activeModelName = candidateModel;
+
+      try {
+        const geminiRes = await withTimeout(
+          ai.models.generateContent({
+            model: candidateModel,
+            contents: userPrompt,
+            config: {
+              systemInstruction: SYSTEM_INSTRUCTION,
+              responseMimeType: 'application/json',
+              responseSchema,
+            },
+          }),
+          8500
+        );
+        responseText = geminiRes.text || '';
+        lastError = null;
+        break;
+      } catch (err) {
+        lastError = err;
+        if (isModelNotFoundError(err)) {
+          continue;
+        }
+        continue;
+      }
+    }
+
+    if (lastError) {
+      throw lastError;
     }
 
     const parsed = JSON.parse(responseText || '{}') as {
@@ -312,6 +317,7 @@ Pastikan estimasi, komposisi peran, non-personel (termasuk komponen OEM/impor bi
       draftEstimate: normalizedDraft,
       source: 'AI_SERVER',
       modelUsed: activeModelName,
+      attemptedModels,
     });
   } catch {
     const fallback = generateDeterministicArchitecturalEstimate(

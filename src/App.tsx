@@ -62,6 +62,7 @@ import {
   ProjectProfile,
   RegulationConfigPayload,
   RegulationReasonCode,
+  RegulationSnapshot,
   RegulationVerificationInfo,
   SavedSimulation,
   SyncStatus,
@@ -391,17 +392,55 @@ export default function App() {
     }
   }, []);
 
-  // Auto-save active draft
+  // Helper: build an immutable regulation snapshot for draft/simulation audit trails
+  const buildRegulationSnapshot = useCallback(
+    (
+      cfg: RegulationConfigPayload,
+      verInfo?: RegulationVerificationInfo
+    ): RegulationSnapshot => ({
+      version: cfg.version,
+      snapshotAt: new Date().toISOString(),
+      lastVerifiedAt: verInfo?.lastVerifiedAt ?? cfg.lastVerifiedAt ?? null,
+      reasonCode: verInfo?.reasonCode,
+      sourceAuthority: cfg.sourceAuthority,
+      activeRules: cfg.regulations
+        .filter((r) => r.active)
+        .map((r) => ({
+          code: r.code,
+          status: r.status || 'BERLAKU',
+          effectiveDate: r.effectiveDate,
+          sourceUrl: r.sourceUrl,
+        })),
+    }),
+    []
+  );
+
+  // Auto-save active draft WITH its regulation snapshot so HPS/RAB always retains legal basis metadata
   useEffect(() => {
     try {
+      const regulationSnapshot = buildRegulationSnapshot(regulationConfig, verificationInfo);
       localStorage.setItem(
         STORAGE_KEYS.ACTIVE_DRAFT,
-        JSON.stringify({ profile, personnelItems, nonPersonnelItems, financials })
+        JSON.stringify({
+          profile,
+          personnelItems,
+          nonPersonnelItems,
+          financials,
+          regulationSnapshot,
+        })
       );
     } catch {
       // Ignore storage quota errors
     }
-  }, [profile, personnelItems, nonPersonnelItems, financials]);
+  }, [
+    profile,
+    personnelItems,
+    nonPersonnelItems,
+    financials,
+    regulationConfig,
+    verificationInfo,
+    buildRegulationSnapshot,
+  ]);
 
   // Live On-App-Open Regulation Verification (non-blocking, accurate error codes, honest timestamps)
   const executeBackgroundRegulationSync = useCallback(
@@ -440,10 +479,12 @@ export default function App() {
       let failureReason: RegulationReasonCode = 'NETWORK_ERR';
       let failureDetail =
         'Tidak dapat terhubung ke endpoint verifikasi regulasi /api/regulations.';
+      let attemptedModelsList: string[] = [];
+      let lastModelTried: string | undefined;
 
       try {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 15500);
+        const timeout = setTimeout(() => controller.abort(), 30000);
         const isApiRegulations = endpointUrl.includes('/api/regulations');
         const activeCodes = currentCfg.regulations
           .filter((r) => r.active)
@@ -480,7 +521,10 @@ export default function App() {
         } else {
           type RegulationApiResponse = Record<string, unknown> & {
             verified?: boolean;
+            liveVerified?: boolean;
             reason?: RegulationReasonCode;
+            modelUsed?: string;
+            attemptedModels?: string[];
             lastVerifiedAt?: string | null;
             verification?: RegulationVerificationInfo;
           };
@@ -500,10 +544,15 @@ export default function App() {
             } else {
               const ver = data.verification;
               const isVerifiedLive =
+                data.liveVerified === true ||
                 data.verified === true ||
-                (ver?.verified === true && ver.verifiedBy === 'GEMINI_SEARCH_GROUNDING');
+                (ver?.liveVerified === true && ver.verifiedBy === 'GEMINI_SEARCH_GROUNDING');
               const serverReason: RegulationReasonCode =
-                data.reason || ver?.reasonCode || (isVerifiedLive ? 'OK' : 'GROUNDING_ERROR');
+                data.reason ||
+                ver?.reasonCode ||
+                (isVerifiedLive ? 'OK' : 'GROUNDING_UNAVAILABLE');
+              attemptedModelsList = data.attemptedModels || ver?.attemptedModels || [];
+              lastModelTried = data.modelUsed || ver?.modelUsed;
 
               // Only update timestamps when verification ACTUALLY succeeded
               const preservedLastVerifiedAt = isVerifiedLive
@@ -529,7 +578,10 @@ export default function App() {
                 setVerificationInfo({
                   ...ver,
                   verified: isVerifiedLive,
+                  liveVerified: isVerifiedLive,
                   reasonCode: serverReason,
+                  modelUsed: lastModelTried,
+                  attemptedModels: attemptedModelsList,
                   lastVerifiedAt: preservedLastVerifiedAt || null,
                 });
                 setSyncStatus(isVerifiedLive ? 'SYNCED' : 'OFFLINE CACHE');
@@ -551,13 +603,19 @@ export default function App() {
                         ...ver,
                         state: 'VERIFIED_LIVE',
                         verified: true,
+                        liveVerified: true,
                         reasonCode: 'OK',
+                        modelUsed: lastModelTried,
+                        attemptedModels: attemptedModelsList,
                         lastVerifiedAt: preservedLastVerifiedAt,
                       }
                     : {
                         state: 'VERIFIED_LIVE',
                         verified: true,
+                        liveVerified: true,
                         reasonCode: 'OK',
+                        modelUsed: lastModelTried,
+                        attemptedModels: attemptedModelsList,
                         lastVerifiedAt: preservedLastVerifiedAt,
                         verifiedBy: 'GEMINI_SEARCH_GROUNDING',
                         headlineBadge: `REGULASI TERVERIFIKASI: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(preservedLastVerifiedAt)}`,
@@ -575,7 +633,7 @@ export default function App() {
                 return;
               }
 
-              // Endpoint responded with JSON, but live verification did NOT complete (e.g., MISSING_KEY / TIMEOUT / GROUNDING_ERROR)
+              // Endpoint responded with JSON, but live verification did NOT complete
               failureReason = serverReason;
               failureDetail =
                 ver?.warningMessage ||
@@ -589,7 +647,7 @@ export default function App() {
           (err.name === 'AbortError' || err.message.toLowerCase().includes('abort'))
         ) {
           failureReason = 'TIMEOUT';
-          failureDetail = 'Permintaan verifikasi melewati batas waktu (TIMEOUT).';
+          failureDetail = 'Permintaan verifikasi melewati batas waktu 30 detik (TIMEOUT).';
         } else {
           failureReason = 'NETWORK_ERR';
           failureDetail = 'Gagal menjangkau jaringan atau endpoint /api/regulations.';
@@ -602,7 +660,10 @@ export default function App() {
       setVerificationInfo({
         state: 'CACHE_UNVERIFIED',
         verified: false,
+        liveVerified: false,
         reasonCode: failureReason,
+        modelUsed: lastModelTried,
+        attemptedModels: attemptedModelsList,
         lastVerifiedAt: fallbackCfg.lastVerifiedAt || null,
         verifiedBy: 'LOCAL_CACHE',
         headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG (${failureReason})`,
@@ -762,6 +823,27 @@ export default function App() {
 
   const handleApplyPendingRegulationUpdate = () => {
     if (!pendingRegulationPayload) return;
+
+    // Preserve a snapshot of the previous regulation version & current HPS/RAB draft BEFORE applying updates
+    const previousSnapshot = buildRegulationSnapshot(regulationConfig, verificationInfo);
+    const versionSnapshotEntry: SavedSimulation = {
+      id: `sim-snapshot-${Date.now()}`,
+      savedAt: new Date().toISOString(),
+      regulationVersion: regulationConfig.version,
+      regulationSnapshot: previousSnapshot,
+      profile: {
+        ...profile,
+        projectName: `${profile.projectName} [Snapshot ${regulationConfig.version}]`,
+      },
+      personnelItems: personnelItems.map((i) => ({ ...i })),
+      nonPersonnelItems: nonPersonnelItems.map((i) => ({ ...i })),
+      financials: { ...financials },
+      summary: { ...summary },
+    };
+    const nextSimulations = [versionSnapshotEntry, ...savedSimulations];
+    setSavedSimulations(nextSimulations);
+    localStorage.setItem(STORAGE_KEYS.SAVED_SIMULATIONS, JSON.stringify(nextSimulations));
+
     const isVerifiedLive = verificationInfo.verified === true;
     const verifiedAt = isVerifiedLive ? pendingRegulationPayload.lastVerifiedAt || null : null;
     const remainingAlerts = verificationInfo.changeAlerts.filter(
@@ -797,7 +879,7 @@ export default function App() {
     handleApplySyncedConfig(
       pendingRegulationPayload,
       isVerifiedLive ? 'SYNCED' : 'OFFLINE CACHE',
-      `Acuan regulasi berhasil diperbarui ke ${pendingRegulationPayload.version} (Perpres 46/2025, Perlem LKPP 3/2026, PMK 32/2025 & PMK 54/2026).`,
+      `Snapshot versi ${regulationConfig.version} disimpan. Acuan regulasi diperbarui ke ${pendingRegulationPayload.version}.`,
       updatedInfo
     );
   };
@@ -831,6 +913,7 @@ export default function App() {
       id: `sim-${Date.now()}`,
       savedAt: new Date().toISOString(),
       regulationVersion: regulationConfig.version,
+      regulationSnapshot: buildRegulationSnapshot(regulationConfig, verificationInfo),
       profile: { ...profile },
       personnelItems: personnelItems.map((i) => ({ ...i })),
       nonPersonnelItems: nonPersonnelItems.map((i) => ({ ...i })),
@@ -1241,10 +1324,10 @@ export default function App() {
                         : 'text-emerald-300'
                     }
                   >
-                    {verificationInfo.state === 'VERIFYING'
+                  {verificationInfo.state === 'VERIFYING'
                       ? 'MEMVERIFIKASI REGULASI RESMI TERBARU...'
                       : verificationInfo.hasNewerRegulations && verificationInfo.changeAlerts.length > 0
-                      ? `PERINGATAN PEMBARUAN REGULASI: ${verificationInfo.changeAlerts.length} PERUBAHAN TERDETEKSI`
+                      ? `PEMBARUAN REGULASI TERDETEKSI (${verificationInfo.changeAlerts.length})`
                       : verificationInfo.state === 'CACHE_UNVERIFIED'
                       ? 'MODE CACHE — BELUM DIVERIFIKASI ULANG'
                       : verificationInfo.headlineBadge}
@@ -1257,18 +1340,24 @@ export default function App() {
                 </div>
                 <p className="text-[11px] font-mono text-slate-300 leading-snug">
                   {verificationInfo.hasNewerRegulations && verificationInfo.changeAlerts.length > 0
-                    ? 'Sistem mendeteksi peraturan pemerintah yang lebih baru atau menggantikan rujukan yang sedang aktif.'
+                    ? 'Tarif aktif tidak ditimpa otomatis. Klik konfirmasi untuk menyimpan snapshot versi lama lalu menerapkan acuan baru.'
                     : verificationInfo.state === 'CACHE_UNVERIFIED'
-                    ? `${verificationInfo.warningMessage || 'Verifikasi live belum tersedia.'} · Verifikasi terakhir: ${
+                    ? `${verificationInfo.warningMessage || 'Verifikasi live belum tersedia.'}${
+                        verificationInfo.attemptedModels && verificationInfo.attemptedModels.length > 0
+                          ? ` · Model dicoba: ${verificationInfo.attemptedModels.join(' → ')}`
+                          : verificationInfo.modelUsed
+                          ? ` · Model: ${verificationInfo.modelUsed}`
+                          : ''
+                      } · Snapshot draft tersimpan (${regulationConfig.version}) · Verifikasi terakhir: ${
                         verificationInfo.lastVerifiedAt
                           ? formatTimestampID(verificationInfo.lastVerifiedAt)
                           : 'Belum pernah terverifikasi live'
                       }`
                     : verificationInfo.state === 'VERIFYING'
-                    ? 'Menghubungi endpoint /api/regulations (tanpa cache Service Worker)...'
+                    ? 'Memverifikasi ke /api/regulations (cache: no-store, timeout 30 detik)...'
                     : `Sumber: ${
                         verificationInfo.verifiedBy === 'GEMINI_SEARCH_GROUNDING'
-                          ? `Google Search Grounding (${verificationInfo.modelUsed || 'gemini-2.5-flash'})`
+                          ? `Google Search Grounding (${verificationInfo.modelUsed || 'gemini-3.5-flash-lite'})`
                           : 'Registri Server'
                       }${
                         verificationInfo.lastVerifiedAt
@@ -1286,7 +1375,7 @@ export default function App() {
                   onClick={handleApplyPendingRegulationUpdate}
                   className="px-3.5 py-1.5 text-xs font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 transition-colors whitespace-nowrap"
                 >
-                  PERBARUI ACUAN REGULASI
+                  Terapkan &amp; Snapshot Versi
                 </button>
               )}
               <button

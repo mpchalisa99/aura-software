@@ -59,6 +59,8 @@ export type RegulationReasonCode =
   | 'NETWORK_ERR'
   | 'OFFLINE'
   | 'INVALID_JSON'
+  | 'GROUNDING_UNAVAILABLE'
+  | 'GROUNDING_SLOW'
   | 'GROUNDING_ERROR'
   | 'INTERNAL_ERR'
   | `HTTP_${number}`
@@ -67,7 +69,9 @@ export type RegulationReasonCode =
 export interface RegulationVerificationInfo {
   state: RegulationVerificationState;
   verified?: boolean;
+  liveVerified?: boolean;
   reasonCode?: RegulationReasonCode;
+  attemptedModels?: string[];
   lastVerifiedAt: string | null;
   verifiedBy: 'GEMINI_SEARCH_GROUNDING' | 'SERVER_REGISTRY' | 'LOCAL_CACHE';
   modelUsed?: string;
@@ -170,10 +174,25 @@ export interface CalculationSummary {
   grandTotalEstimation: number; // DPP + PPN
 }
 
+export interface RegulationSnapshot {
+  version: string;
+  snapshotAt: string;
+  lastVerifiedAt: string | null;
+  reasonCode?: RegulationReasonCode;
+  sourceAuthority: string;
+  activeRules: Array<{
+    code: string;
+    status: RegulationLegalStatus;
+    effectiveDate?: string;
+    sourceUrl?: string;
+  }>;
+}
+
 export interface SavedSimulation {
   id: string;
   savedAt: string;
   regulationVersion: string;
+  regulationSnapshot?: RegulationSnapshot;
   profile: ProjectProfile;
   personnelItems: PersonnelAllocationItem[];
   nonPersonnelItems: NonPersonnelCostItem[];

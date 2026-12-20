@@ -1,8 +1,6 @@
 import React, { useState } from 'react';
 import {
-  AlertTriangle,
   BookOpen,
-  CheckCircle2,
   ExternalLink,
   Plus,
   RefreshCw,
@@ -10,7 +8,6 @@ import {
   Search,
   Settings2,
   ShieldAlert,
-  WifiOff,
 } from 'lucide-react';
 import { DEFAULT_REGULATION_CONFIG } from '../data/defaultRegulations';
 import {
@@ -174,104 +171,6 @@ export const RegulationTab: React.FC<RegulationTabProps> = ({
               <span>Reset Tabel Bawaan</span>
             </button>
           </div>
-        </div>
-
-        {/* Verification Status Banner */}
-        <div className="mt-4 space-y-3">
-          {verificationInfo.state === 'CACHE_UNVERIFIED' && (
-            <div className="bg-amber-950/50 border border-amber-400/50 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs font-mono text-amber-200">
-              <div className="flex items-start gap-2">
-                <WifiOff className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-bold">MODE CACHE — BELUM DIVERIFIKASI ULANG</span>
-                    {verificationInfo.reasonCode && (
-                      <span className="px-1.5 py-0.5 text-[10px] font-bold bg-amber-400/20 border border-amber-400/60 text-amber-200">
-                        {verificationInfo.reasonCode}
-                      </span>
-                    )}
-                  </div>
-                  <span className="block text-[11px] text-amber-100/80 font-sans mt-0.5">
-                    {verificationInfo.warningMessage ||
-                      'Koneksi ke server verifikasi /api/regulations belum tersedia. Menampilkan cache lokal terakhir tanpa mengklaim status terbaru.'}{' '}
-                    Verifikasi terakhir:{' '}
-                    {verificationInfo.lastVerifiedAt
-                      ? formatTimestampID(verificationInfo.lastVerifiedAt)
-                      : 'Belum pernah terverifikasi live'}
-                    .
-                  </span>
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={isVerifyingRegulations}
-                onClick={onReverifyRegulations || onOpenRadarModal}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 whitespace-nowrap shrink-0"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isVerifyingRegulations ? 'animate-spin' : ''}`} />
-                <span>{isVerifyingRegulations ? 'Memverifikasi...' : 'Verifikasi Ulang'}</span>
-              </button>
-            </div>
-          )}
-
-          {verificationInfo.hasNewerRegulations && (
-            <div className="bg-rose-950/45 border border-rose-400/55 p-4 space-y-2.5 text-xs">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-mono font-bold text-rose-300">
-                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-                  <span>TERDETEKSI PEMBARUAN / PERUBAHAN STATUS REGULASI RESMI</span>
-                </div>
-                {hasPendingUpdate && (
-                  <button
-                    type="button"
-                    onClick={onApplyPendingRegulationUpdate}
-                    className="px-3.5 py-1.5 text-xs font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 whitespace-nowrap shrink-0"
-                  >
-                    PERBARUI ACUAN REGULASI
-                  </button>
-                )}
-              </div>
-              <div className="space-y-1.5">
-                {verificationInfo.changeAlerts.map((alert) => (
-                  <div
-                    key={alert.id}
-                    className="bg-[#081224] border border-rose-500/30 p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                  >
-                    <div>
-                      <span className="font-mono text-[11px] text-amber-300">
-                        {alert.previousCode} → {alert.latestCode} ({alert.status})
-                      </span>
-                      <p className="text-[11px] text-slate-300 mt-0.5">{alert.summary}</p>
-                    </div>
-                    <a
-                      href={alert.sourceUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1 text-[11px] font-mono text-cyan-300 hover:text-white underline underline-offset-2 whitespace-nowrap shrink-0"
-                    >
-                      <span>Sumber Resmi</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {verificationInfo.state === 'VERIFIED_LIVE' && (
-            <div className="bg-emerald-950/35 border border-emerald-400/40 p-3 flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-emerald-200">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>{verificationInfo.headlineBadge}</span>
-              </div>
-              <span className="text-[11px] text-emerald-100/80">
-                Metode:{' '}
-                {verificationInfo.verifiedBy === 'GEMINI_SEARCH_GROUNDING'
-                  ? `Google Search Grounding (${verificationInfo.modelUsed || 'gemini-2.5-flash'})`
-                  : 'Registri Server Terverifikasi'}
-              </span>
-            </div>
-          )}
         </div>
 
         {/* Active & Historical Regulation Reference List */}

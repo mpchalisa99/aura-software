@@ -11,6 +11,7 @@ import {
 } from '../src/types/aura';
 import { runDeterministicAudit } from '../src/utils/auditEngine';
 import { calculateProjectSummary, formatIDR, formatNumberID } from '../src/utils/formatters';
+import { getGeminiModelCandidates, isModelNotFoundError } from './_geminiConfig';
 
 interface AuditRequestBody {
   profile?: ProjectProfile;
@@ -65,6 +66,7 @@ export default async function handler(req: Request, res: Response) {
     });
   }
 
+  const modelCandidates = getGeminiModelCandidates();
   const deterministicBase = runDeterministicAudit(
     profile,
     personnelItems,
@@ -72,7 +74,7 @@ export default async function handler(req: Request, res: Response) {
     financials,
     regulationConfig,
     'AI_SERVER_AUDIT',
-    'gemini-2.5-flash'
+    modelCandidates[0]
   );
 
   const summary = calculateProjectSummary(
@@ -172,26 +174,52 @@ Tuliskan dalam Bahasa Indonesia formal militer/pemerintahan:
       ],
     };
 
-    const activeModelName = 'gemini-2.5-flash';
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error('Gemini audit timeout (>7000ms)')), 7000);
-    });
+    const attemptedModels: string[] = [];
+    let activeModelName = modelCandidates[0];
+    let responseText = '';
+    let lastError: unknown = null;
 
-    const geminiRes = await Promise.race([
-      ai.models.generateContent({
-        model: activeModelName,
-        contents: userPrompt,
-        config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          temperature: 0.15,
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      }),
-      timeoutPromise,
-    ]);
+    for (const candidateModel of modelCandidates) {
+      attemptedModels.push(candidateModel);
+      activeModelName = candidateModel;
 
-    const responseText = geminiRes.text || '';
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('Gemini audit timeout (>7000ms)')), 7000);
+        });
+
+        const geminiRes = await Promise.race([
+          ai.models.generateContent({
+            model: candidateModel,
+            contents: userPrompt,
+            config: {
+              systemInstruction: SYSTEM_INSTRUCTION,
+              responseMimeType: 'application/json',
+              responseSchema,
+            },
+          }),
+          timeoutPromise,
+        ]);
+
+        responseText = geminiRes.text || '';
+        lastError = null;
+        break;
+      } catch (err) {
+        lastError = err;
+        if (isModelNotFoundError(err)) {
+          continue;
+        }
+        // Try next candidate if available
+        continue;
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
+    }
+
+    if (lastError) {
+      throw lastError;
+    }
 
     const parsedAi = JSON.parse(responseText || '{}') as {
       executiveSummary?: string;
@@ -255,11 +283,16 @@ Tuliskan dalam Bahasa Indonesia formal militer/pemerintahan:
       },
     };
 
-    return res.status(200).json(finalReport);
+    return res.status(200).json({
+      ...finalReport,
+      attemptedModels,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Terjadi kesalahan saat memproses audit AI.';
     return res.status(502).json({
       error: `Layanan AI Server tidak dapat menyelesaikan permintaan (${message}). Menampilkan hasil analisis mesin deterministik terverifikasi.`,
+      modelUsed: modelCandidates[0],
+      attemptedModels: modelCandidates,
       fallbackReport: {
         ...deterministicBase,
         source: 'LOCAL_HEURISTIC_ENGINE',
