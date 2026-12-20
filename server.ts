@@ -20,10 +20,17 @@ async function startServer() {
       if (!res.headersSent) {
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
-        res.status(500).json({
+        res.status(200).json({
           verified: false,
-          reason: 'INTERNAL_ERR',
-          error: err instanceof Error ? err.message : 'Kesalahan internal endpoint /api/regulations.',
+          liveVerified: false,
+          reason: 'GROUNDING_UNAVAILABLE',
+          modelUsed: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite',
+          attemptedModels: [],
+          lastVerifiedAt: null,
+          errorMessage:
+            err instanceof Error
+              ? err.message.slice(0, 180)
+              : 'Kesalahan internal endpoint /api/regulations.',
         });
       }
     }

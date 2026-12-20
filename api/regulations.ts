@@ -57,8 +57,57 @@ function isTrustedOfficialUrl(rawUrl: string): boolean {
   }
 }
 
+function safeHostname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname || 'sumber-resmi.go.id';
+  } catch {
+    return 'sumber-resmi.go.id';
+  }
+}
+
+function safeErrorMessage(err: unknown, fallback = 'Grounding regulasi tidak tersedia.'): string {
+  try {
+    if (err instanceof Error && typeof err.message === 'string' && err.message.trim()) {
+      return err.message.trim().slice(0, 180);
+    }
+    if (typeof err === 'string' && err.trim()) {
+      return err.trim().slice(0, 180);
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeCloneBaseConfig(): RegulationConfigPayload {
+  const regulations = Array.isArray(DEFAULT_REGULATION_CONFIG?.regulations)
+    ? DEFAULT_REGULATION_CONFIG.regulations.map((r) => ({ ...r }))
+    : [];
+  return {
+    ...DEFAULT_REGULATION_CONFIG,
+    regulations,
+  };
+}
+
+function safeFormatShortDateId(iso: string | null | undefined): string | null {
+  if (!iso || typeof iso !== 'string') return null;
+  try {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return null;
+    return new Intl.DateTimeFormat('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(date);
+  } catch {
+    return null;
+  }
+}
+
 function normalizeStatus(raw?: string): RegulationLegalStatus {
-  const upper = (raw || '').toUpperCase().trim();
+  const upper = (typeof raw === 'string' ? raw : '').toUpperCase().trim();
   if (upper.includes('DICABUT') || upper.includes('REVOK')) return 'DICABUT';
   if (upper.includes('DIUBAH') || upper.includes('AMEND')) return 'DIUBAH';
   return 'BERLAKU';
@@ -163,21 +212,14 @@ function buildHeadlineBadge(
   reasonCode: RegulationReasonCode,
   hasChanges: boolean
 ): string {
-  const shortTime = lastVerifiedAt
-    ? new Intl.DateTimeFormat('id-ID', {
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      }).format(new Date(lastVerifiedAt))
-    : null;
+  const shortTime = safeFormatShortDateId(lastVerifiedAt);
+  const regs = Array.isArray(config?.regulations) ? config.regulations : [];
 
-  const perpresActive = config.regulations.find((r) => r.active && r.category === 'Perpres');
-  const perpresTag = perpresActive?.code.includes('46')
+  const perpresActive = regs.find((r) => r?.active && r?.category === 'Perpres');
+  const perpresTag = perpresActive?.code?.includes('46')
     ? 'PERPRES 46/2025'
     : (perpresActive?.code || 'PERPRES PBJ').toUpperCase();
-  const sbmLatest = config.regulations.find((r) => r.active && r.id === 'reg-pmk-54-2026')
+  const sbmLatest = regs.find((r) => r?.active && r?.id === 'reg-pmk-54-2026')
     ? 'SBM PMK 54/2026'
     : 'SBM PMK 32/2025';
 
@@ -190,69 +232,114 @@ function buildHeadlineBadge(
   return `MODE CACHE — BELUM DIVERIFIKASI ULANG (${reasonCode})${shortTime ? ` | Cek Terakhir: ${shortTime}` : ''}`;
 }
 
-export default async function handler(req: Request, res: Response) {
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-
-  const modelCandidates = getGeminiModelCandidates();
+/**
+ * Safely reads optional regulation metadata params only.
+ * Explicitly ignores any user HPS/RAB numeric inputs so regulation checks never depend on them.
+ */
+function safeExtractRequestParams(req: Request): {
+  forceRefresh: boolean;
+  clientVersion: string | undefined;
+  clientActiveCodes: string[];
+} {
+  let forceRefresh = false;
+  let clientVersion: string | undefined;
+  let clientActiveCodes: string[] = [];
 
   try {
-    if (req.method !== 'GET' && req.method !== 'POST') {
-      res.setHeader('Allow', 'GET, POST');
+    const query =
+      req?.query && typeof req.query === 'object'
+        ? (req.query as Record<string, unknown>)
+        : {};
+    let body: Record<string, unknown> = {};
+
+    // Vercel serverless req.body can be a getter that throws on invalid JSON
+    try {
+      const rawBody: unknown = req?.body;
+      if (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)) {
+        body = rawBody as Record<string, unknown>;
+      } else if (typeof rawBody === 'string' && rawBody.trim()) {
+        const parsed = JSON.parse(rawBody);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      body = {};
+    }
+
+    forceRefresh =
+      query.force === '1' || query.force === 'true' || body.force === true;
+    clientVersion =
+      typeof query.currentVersion === 'string' && query.currentVersion.trim()
+        ? query.currentVersion.trim()
+        : typeof body.currentVersion === 'string' && body.currentVersion.trim()
+        ? body.currentVersion.trim()
+        : undefined;
+
+    if (Array.isArray(body.activeCodes)) {
+      clientActiveCodes = body.activeCodes
+        .filter((c): c is string => typeof c === 'string')
+        .map((c) => c.trim())
+        .filter(Boolean);
+    } else if (typeof query.activeCodes === 'string' && query.activeCodes.trim()) {
+      clientActiveCodes = query.activeCodes
+        .split('|')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  } catch {
+    return { forceRefresh: false, clientVersion: undefined, clientActiveCodes: [] };
+  }
+
+  return { forceRefresh, clientVersion, clientActiveCodes };
+}
+
+function setJsonHeaders(res: Response): void {
+  try {
+    if (typeof res?.setHeader === 'function' && !res?.headersSent) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    }
+  } catch {
+    // Ignore header mutation errors if headers are already sent
+  }
+}
+
+export default async function handler(req: Request, res: Response) {
+  let primaryModel = 'gemini-3.5-flash-lite';
+  let attemptedModelsForFatal: string[] = [];
+
+  try {
+    setJsonHeaders(res);
+
+    const modelCandidates = getGeminiModelCandidates();
+    primaryModel = modelCandidates[0] || primaryModel;
+
+    const method = (req?.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'POST' && method !== 'OPTIONS') {
+      try {
+        if (typeof res?.setHeader === 'function' && !res?.headersSent) {
+          res.setHeader('Allow', 'GET, POST');
+        }
+      } catch {
+        // Ignore header errors
+      }
       return res.status(405).json({
         verified: false,
         liveVerified: false,
         reason: 'HTTP_405',
-        modelUsed: modelCandidates[0],
+        modelUsed: primaryModel,
         attemptedModels: [],
-        error: 'Metode HTTP tidak diizinkan. Gunakan GET atau POST pada /api/regulations.',
+        lastVerifiedAt: null,
+        errorMessage: 'Metode HTTP tidak diizinkan. Gunakan GET atau POST pada /api/regulations.',
       });
     }
 
-    const query = (req.query || {}) as Record<string, string | string[] | undefined>;
-    let body: {
-      currentVersion?: string;
-      activeCodes?: string[];
-      force?: boolean;
-    } = {};
-
-    if (req.body && typeof req.body === 'object') {
-      body = req.body as typeof body;
-    } else if (typeof req.body === 'string' && req.body.trim()) {
-      try {
-        const parsedBody = JSON.parse(req.body);
-        if (parsedBody && typeof parsedBody === 'object') {
-          body = parsedBody;
-        }
-      } catch {
-        return res.status(400).json({
-          verified: false,
-          liveVerified: false,
-          reason: 'INVALID_JSON',
-          modelUsed: modelCandidates[0],
-          attemptedModels: [],
-          error: 'Body JSON permintaan tidak valid.',
-        });
-      }
+    if (method === 'OPTIONS') {
+      return res.status(200).json({ ok: true });
     }
 
-    const forceRefresh =
-      query.force === '1' || query.force === 'true' || Boolean(body.force);
-    const clientVersion =
-      typeof query.currentVersion === 'string'
-        ? query.currentVersion
-        : typeof body.currentVersion === 'string'
-        ? body.currentVersion
-        : undefined;
-
-    const clientActiveCodes: string[] = Array.isArray(body.activeCodes)
-      ? body.activeCodes.filter((c): c is string => typeof c === 'string')
-      : typeof query.activeCodes === 'string'
-      ? query.activeCodes
-          .split('|')
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
+    const { forceRefresh, clientVersion, clientActiveCodes } = safeExtractRequestParams(req);
 
     const now = Date.now();
     // Only cache genuine successful live verifications
@@ -265,15 +352,12 @@ export default async function handler(req: Request, res: Response) {
         : null;
 
     if (!activeBundle) {
-      const baseConfig: RegulationConfigPayload = {
-        ...DEFAULT_REGULATION_CONFIG,
-        regulations: DEFAULT_REGULATION_CONFIG.regulations.map((r) => ({ ...r })),
-      };
+      const baseConfig: RegulationConfigPayload = safeCloneBaseConfig();
 
-      const rawApiKey = process.env.GEMINI_API_KEY;
-      const hasValidKey = Boolean(
-        rawApiKey && rawApiKey.trim() && rawApiKey.trim() !== 'MY_GEMINI_API_KEY'
-      );
+      const rawApiKey =
+        typeof process !== 'undefined' && process?.env ? process.env.GEMINI_API_KEY : undefined;
+      const trimmedApiKey = typeof rawApiKey === 'string' ? rawApiKey.trim() : '';
+      const hasValidKey = Boolean(trimmedApiKey && trimmedApiKey !== 'MY_GEMINI_API_KEY');
 
       if (!hasValidKey) {
         activeBundle = {
@@ -288,7 +372,7 @@ export default async function handler(req: Request, res: Response) {
           liveVerified: false,
           reasonCode: 'MISSING_KEY',
           verifiedBy: 'SERVER_REGISTRY',
-          modelUsed: modelCandidates[0],
+          modelUsed: primaryModel,
           attemptedModels: [],
           groundedSources: [],
           liveAlerts: [],
@@ -298,13 +382,15 @@ export default async function handler(req: Request, res: Response) {
       } else {
         const deadlineMs = Date.now() + TOTAL_GROUNDING_BUDGET_MS;
         const attemptedModels: string[] = [];
+        attemptedModelsForFatal = attemptedModels;
         let lastError: unknown = null;
-        let lastModelUsed = modelCandidates[0];
+        let lastModelUsed = primaryModel;
         interface GroundedInteractionResult {
           steps?: Array<{
             type?: string;
             content?: Array<{
               type?: string;
+              text?: string;
               annotations?: Array<{ type?: string; url?: string; title?: string }>;
             }>;
           }>;
@@ -313,15 +399,21 @@ export default async function handler(req: Request, res: Response) {
         let succeededInteraction: GroundedInteractionResult | null = null;
         let hitTimeout = false;
 
-        const ai = new GoogleGenAI({
-          apiKey: rawApiKey!.trim(),
-          httpOptions: {
-            timeout: PER_ATTEMPT_TIMEOUT_MS,
-            headers: {
-              'User-Agent': 'aistudio-build',
+        let ai: GoogleGenAI | null = null;
+        try {
+          ai = new GoogleGenAI({
+            apiKey: trimmedApiKey,
+            httpOptions: {
+              timeout: PER_ATTEMPT_TIMEOUT_MS,
+              headers: {
+                'User-Agent': 'aistudio-build',
+              },
             },
-          },
-        });
+          });
+        } catch (initErr) {
+          lastError = initErr;
+          ai = null;
+        }
 
         // Compact prompt for fast low-token Google Search Grounding responses
         const prompt = `Cek status terbaru dari peraturan.bpk.go.id, jdih.lkpp.go.id, jdih.kemenkeu.go.id untuk:
@@ -333,249 +425,337 @@ Balas HANYA JSON padat tanpa narasi:
 {"checkedItems":[{"id":"","code":"","status":"BERLAKU|DIUBAH|DICABUT","effectiveDate":"YYYY-MM-DD","sourceUrl":""}],"newerRegulations":[{"previousCode":"","latestCode":"","title":"","status":"BERLAKU","effectiveDate":"YYYY-MM-DD","sourceUrl":""}]}`;
 
         // Try each configured Gemini model candidate; cap each attempt so retries stay within 15s total
-        for (const candidateModel of modelCandidates) {
-          const remainingMs = deadlineMs - Date.now();
-          if (remainingMs < 1500) {
-            hitTimeout = true;
-            break;
-          }
-          const attemptBudgetMs = Math.min(PER_ATTEMPT_TIMEOUT_MS, remainingMs);
+        if (ai) {
+          for (const candidateModel of modelCandidates) {
+            const remainingMs = deadlineMs - Date.now();
+            if (remainingMs < 1500) {
+              hitTimeout = true;
+              break;
+            }
+            const attemptBudgetMs = Math.min(PER_ATTEMPT_TIMEOUT_MS, remainingMs);
 
-          attemptedModels.push(candidateModel);
-          lastModelUsed = candidateModel;
+            attemptedModels.push(candidateModel);
+            lastModelUsed = candidateModel;
 
-          const abortController = new AbortController();
-          const attemptTimer = setTimeout(() => {
-            abortController.abort(new Error('GROUNDING_SLOW'));
-          }, attemptBudgetMs);
+            const abortController = new AbortController();
+            const attemptTimer = setTimeout(() => {
+              try {
+                abortController.abort(new Error('GROUNDING_SLOW'));
+              } catch {
+                // Ignore abort errors
+              }
+            }, attemptBudgetMs);
 
-          const isModernGemini4 =
-            candidateModel.startsWith('gemini-4-') || candidateModel === 'gemini-helium';
-          const generationConfig: {
-            max_output_tokens: number;
-            temperature?: number;
-            thinking_level?: 'minimal' | 'low';
-          } = {
-            max_output_tokens: 768,
-            thinking_level: candidateModel === 'gemini-4-hydrogen' ? 'low' : 'minimal',
-          };
-          if (!isModernGemini4) {
-            generationConfig.temperature = 0;
-          }
+            const isModernGemini4 =
+              candidateModel.startsWith('gemini-4-') || candidateModel === 'gemini-helium';
+            const generationConfig: {
+              max_output_tokens: number;
+              temperature?: number;
+              thinking_level?: 'minimal' | 'low';
+            } = {
+              max_output_tokens: 768,
+              thinking_level: candidateModel === 'gemini-4-hydrogen' ? 'low' : 'minimal',
+            };
+            if (!isModernGemini4) {
+              generationConfig.temperature = 0;
+            }
 
-          try {
-            const abortPromise = new Promise<never>((_, reject) => {
-              abortController.signal.addEventListener(
-                'abort',
-                () => {
-                  const abortErr = new Error(
-                    `Google Search Grounding > ${TOTAL_GROUNDING_BUDGET_MS / 1000}s (GROUNDING_SLOW)`
-                  );
-                  abortErr.name = 'AbortError';
-                  reject(abortErr);
-                },
-                { once: true }
-              );
-            });
+            try {
+              const abortPromise = new Promise<never>((_, reject) => {
+                abortController.signal.addEventListener(
+                  'abort',
+                  () => {
+                    const abortErr = new Error(
+                      `Google Search Grounding > ${TOTAL_GROUNDING_BUDGET_MS / 1000}s (GROUNDING_SLOW)`
+                    );
+                    abortErr.name = 'AbortError';
+                    reject(abortErr);
+                  },
+                  { once: true }
+                );
+              });
 
-            const interaction = await Promise.race([
-              ai.interactions.create({
-                model: candidateModel,
-                input: prompt,
-                tools: [{ type: 'google_search' }],
-                generation_config: generationConfig,
-                store: false,
-              }),
-              abortPromise,
-            ]);
+              const interaction = await Promise.race([
+                ai.interactions.create({
+                  model: candidateModel,
+                  input: prompt,
+                  tools: [{ type: 'google_search' }],
+                  generation_config: generationConfig,
+                  store: false,
+                }),
+                abortPromise,
+              ]);
 
-            succeededInteraction = interaction as unknown as GroundedInteractionResult;
-            break;
-          } catch (err) {
-            lastError = err;
-            const isTimeoutErr =
-              (err instanceof Error &&
-                (err.name === 'AbortError' ||
-                  err.message.toLowerCase().includes('timeout') ||
-                  err.message.toLowerCase().includes('abort') ||
-                  err.message.toLowerCase().includes('grounding_slow'))) ||
-              abortController.signal.aborted;
-
-            if (isTimeoutErr) {
-              if (Date.now() >= deadlineMs - 1500) {
-                hitTimeout = true;
+              if (interaction && typeof interaction === 'object') {
+                succeededInteraction = interaction as unknown as GroundedInteractionResult;
                 break;
               }
-              // Single attempt timed out, try next candidate only if budget remains
-              hitTimeout = true;
-              continue;
-            }
+            } catch (err) {
+              lastError = err;
+              const lowerMsg = safeErrorMessage(err, '').toLowerCase();
+              const isTimeoutErr =
+                (err instanceof Error &&
+                  (err.name === 'AbortError' ||
+                    lowerMsg.includes('timeout') ||
+                    lowerMsg.includes('abort') ||
+                    lowerMsg.includes('grounding_slow'))) ||
+                abortController.signal.aborted;
 
-            if (isModelNotFoundError(err)) {
+              if (isTimeoutErr) {
+                if (Date.now() >= deadlineMs - 1500) {
+                  hitTimeout = true;
+                  break;
+                }
+                // Single attempt timed out, try next candidate only if budget remains
+                hitTimeout = true;
+                continue;
+              }
+
+              if (isModelNotFoundError(err)) {
+                continue;
+              }
               continue;
+            } finally {
+              clearTimeout(attemptTimer);
             }
-            continue;
-          } finally {
-            clearTimeout(attemptTimer);
           }
         }
 
         if (succeededInteraction) {
-          const sourcesMap = new Map<string, GroundedSourceLink>();
-          for (const step of succeededInteraction.steps ?? []) {
-            if (step.type === 'model_output') {
-              for (const block of step.content ?? []) {
-                if (block.type === 'text') {
-                  for (const ann of block.annotations ?? []) {
-                    if (ann.type === 'url_citation' && ann.url && !sourcesMap.has(ann.url)) {
-                      if (isTrustedOfficialUrl(ann.url)) {
-                        sourcesMap.set(ann.url, {
-                          title: (ann.title || new URL(ann.url).hostname).trim(),
-                          url: ann.url,
-                        });
+          try {
+            const sourcesMap = new Map<string, GroundedSourceLink>();
+            const textChunks: string[] = [];
+
+            for (const step of succeededInteraction?.steps ?? []) {
+              if (step?.type === 'model_output') {
+                for (const block of step?.content ?? []) {
+                  if (block?.type === 'text') {
+                    if (typeof block?.text === 'string' && block.text.trim()) {
+                      textChunks.push(block.text);
+                    }
+                    for (const ann of block?.annotations ?? []) {
+                      const rawUrl = typeof ann?.url === 'string' ? ann.url.trim() : '';
+                      if (ann?.type === 'url_citation' && rawUrl && !sourcesMap.has(rawUrl)) {
+                        if (isTrustedOfficialUrl(rawUrl)) {
+                          const rawTitle =
+                            typeof ann?.title === 'string' && ann.title.trim()
+                              ? ann.title.trim()
+                              : safeHostname(rawUrl);
+                          sourcesMap.set(rawUrl, {
+                            title: rawTitle,
+                            url: rawUrl,
+                          });
+                        }
                       }
                     }
                   }
                 }
               }
             }
-          }
-          const groundedSources = Array.from(sourcesMap.values());
-          const parsed = extractJsonBlock(succeededInteraction.output_text || '');
-          const verifiedAtIso = new Date().toISOString();
 
-          const updatedRegulations: RegulationReference[] = baseConfig.regulations.map((reg) => {
-            const checkedList = Array.isArray(parsed?.checkedItems)
-              ? (parsed!.checkedItems as Array<Record<string, unknown>>)
-              : [];
-            const match = checkedList.find(
-              (item) =>
-                item.id === reg.id ||
-                (typeof item.code === 'string' &&
-                  reg.code.toLowerCase().includes(item.code.toLowerCase().slice(0, 14)))
-            );
+            const groundedSources = Array.from(sourcesMap.values());
+            const rawOutputText =
+              (typeof succeededInteraction?.output_text === 'string' &&
+              succeededInteraction.output_text.trim()
+                ? succeededInteraction.output_text
+                : textChunks.join('\n')) || '';
+            const parsed = extractJsonBlock(rawOutputText);
 
-            const regNums = reg.code.match(/\d+/g) || [];
-            const primaryNumber = regNums[0] || '';
-            const regYear = String(reg.year);
-            const matchedSource = groundedSources.find((src) => {
-              const haystack = `${src.url} ${src.title}`.toLowerCase();
-              const domainOk =
-                reg.category === 'Perpres'
-                  ? haystack.includes('peraturan.bpk.go.id') ||
-                    haystack.includes('jdih.lkpp.go.id') ||
-                    haystack.includes('peraturan.go.id')
-                  : reg.category === 'LKPP'
-                  ? haystack.includes('jdih.lkpp.go.id') || haystack.includes('peraturan.bpk.go.id')
-                  : reg.category === 'SBM Kemenkeu' || reg.category === 'Perpajakan'
-                  ? haystack.includes('jdih.kemenkeu.go.id') || haystack.includes('peraturan.bpk.go.id')
-                  : haystack.includes('inkindo.org');
-              if (!domainOk || !primaryNumber) return false;
-              const hasNum =
-                new RegExp(`\\b${primaryNumber}\\b`).test(haystack) ||
-                haystack.includes(`-${primaryNumber}-`) ||
-                haystack.includes(`no-${primaryNumber}`);
-              return hasNum && haystack.includes(regYear);
-            });
+            // Empty or unparseable Gemini/grounding output => honest degraded mode without throwing
+            if (groundedSources.length === 0 && !parsed) {
+              activeBundle = {
+                timestamp: now,
+                config: {
+                  ...baseConfig,
+                  lastVerifiedAt: undefined,
+                  verificationSource: 'SERVER_REGISTRY',
+                  groundedSources: [],
+                },
+                verified: false,
+                liveVerified: false,
+                reasonCode: 'GROUNDING_UNAVAILABLE',
+                verifiedBy: 'SERVER_REGISTRY',
+                modelUsed: lastModelUsed,
+                attemptedModels,
+                groundedSources: [],
+                liveAlerts: [],
+                warningMessage: `Respons grounding kosong atau tidak terstruktur (${lastModelUsed}). Menampilkan snapshot ${baseConfig.version}.`,
+              };
+            } else {
+              const verifiedAtIso = new Date().toISOString();
+              const checkedList = Array.isArray(parsed?.checkedItems)
+                ? (parsed!.checkedItems as Array<Record<string, unknown>>)
+                : [];
 
-            if (!match) {
-              return matchedSource ? { ...reg, sourceUrl: matchedSource.url } : reg;
-            }
+              const updatedRegulations: RegulationReference[] = baseConfig.regulations.map(
+                (reg) => {
+                  const match = checkedList.find(
+                    (item) =>
+                      item?.id === reg?.id ||
+                      (typeof item?.code === 'string' &&
+                        typeof reg?.code === 'string' &&
+                        item.code.trim().length >= 4 &&
+                        reg.code.toLowerCase().includes(item.code.toLowerCase().slice(0, 14)))
+                  );
 
-            const verifiedStatus = normalizeStatus(
-              typeof match.status === 'string' ? match.status : reg.status
-            );
+                  const regNums = reg?.code?.match(/\d+/g) || [];
+                  const primaryNumber = regNums[0] || '';
+                  const regYear = String(reg?.year || '');
+                  const matchedSource = groundedSources.find((src) => {
+                    const haystack = `${src?.url || ''} ${src?.title || ''}`.toLowerCase();
+                    const domainOk =
+                      reg?.category === 'Perpres'
+                        ? haystack.includes('peraturan.bpk.go.id') ||
+                          haystack.includes('jdih.lkpp.go.id') ||
+                          haystack.includes('peraturan.go.id')
+                        : reg?.category === 'LKPP'
+                        ? haystack.includes('jdih.lkpp.go.id') ||
+                          haystack.includes('peraturan.bpk.go.id')
+                        : reg?.category === 'SBM Kemenkeu' || reg?.category === 'Perpajakan'
+                        ? haystack.includes('jdih.kemenkeu.go.id') ||
+                          haystack.includes('peraturan.bpk.go.id')
+                        : haystack.includes('inkindo.org');
+                    if (!domainOk || !primaryNumber || !regYear) return false;
+                    const hasNum =
+                      new RegExp(`\\b${primaryNumber}\\b`).test(haystack) ||
+                      haystack.includes(`-${primaryNumber}-`) ||
+                      haystack.includes(`no-${primaryNumber}`);
+                    return hasNum && haystack.includes(regYear);
+                  });
 
-            return {
-              ...reg,
-              status: verifiedStatus,
-              active: verifiedStatus === 'BERLAKU' ? reg.active : false,
-              enactedDate:
-                typeof match.enactedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(match.enactedDate)
-                  ? match.enactedDate
-                  : reg.enactedDate,
-              effectiveDate:
-                typeof match.effectiveDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(match.effectiveDate)
-                  ? match.effectiveDate
-                  : reg.effectiveDate,
-              supersededBy:
-                typeof match.supersededBy === 'string' && match.supersededBy.trim()
-                  ? match.supersededBy.trim()
-                  : reg.supersededBy,
-              sourceUrl: matchedSource ? matchedSource.url : reg.sourceUrl,
-            };
-          });
+                  if (!match) {
+                    return matchedSource?.url ? { ...reg, sourceUrl: matchedSource.url } : reg;
+                  }
 
-          const liveAlerts: RegulationChangeAlert[] = [];
-          if (Array.isArray(parsed?.newerRegulations)) {
-            const rawAlerts = parsed!.newerRegulations as Array<Record<string, unknown>>;
-            rawAlerts.forEach((item, idx) => {
-              const latestCode = typeof item.latestCode === 'string' ? item.latestCode.trim() : '';
-              const title = typeof item.title === 'string' ? item.title.trim() : '';
-              if (!latestCode || !title) return;
-              const alreadyInActive = updatedRegulations.some(
-                (r) => r.active && r.code.toLowerCase().includes(latestCode.toLowerCase())
+                  const verifiedStatus = normalizeStatus(
+                    typeof match?.status === 'string' ? match.status : reg?.status
+                  );
+
+                  return {
+                    ...reg,
+                    status: verifiedStatus,
+                    active: verifiedStatus === 'BERLAKU' ? reg.active : false,
+                    enactedDate:
+                      typeof match?.enactedDate === 'string' &&
+                      /^\d{4}-\d{2}-\d{2}$/.test(match.enactedDate)
+                        ? match.enactedDate
+                        : reg.enactedDate,
+                    effectiveDate:
+                      typeof match?.effectiveDate === 'string' &&
+                      /^\d{4}-\d{2}-\d{2}$/.test(match.effectiveDate)
+                        ? match.effectiveDate
+                        : reg.effectiveDate,
+                    supersededBy:
+                      typeof match?.supersededBy === 'string' && match.supersededBy.trim()
+                        ? match.supersededBy.trim()
+                        : reg.supersededBy,
+                    sourceUrl: matchedSource?.url ? matchedSource.url : reg.sourceUrl,
+                  };
+                }
               );
-              if (alreadyInActive) return;
 
-              const matchingGrounded = groundedSources[idx] || groundedSources[0];
-              if (!matchingGrounded) return;
+              const liveAlerts: RegulationChangeAlert[] = [];
+              if (Array.isArray(parsed?.newerRegulations)) {
+                const rawAlerts = parsed!.newerRegulations as Array<Record<string, unknown>>;
+                rawAlerts.forEach((item, idx) => {
+                  const latestCode =
+                    typeof item?.latestCode === 'string' ? item.latestCode.trim() : '';
+                  const title = typeof item?.title === 'string' ? item.title.trim() : '';
+                  if (!latestCode || !title) return;
+                  const alreadyInActive = updatedRegulations.some(
+                    (r) =>
+                      r?.active &&
+                      typeof r?.code === 'string' &&
+                      r.code.toLowerCase().includes(latestCode.toLowerCase())
+                  );
+                  if (alreadyInActive) return;
 
-              liveAlerts.push({
-                id: `live-alert-${idx}-${Date.now()}`,
-                previousCode:
-                  typeof item.previousCode === 'string' ? item.previousCode : 'Regulasi Sebelumnya',
-                latestCode,
-                title,
-                status: normalizeStatus(typeof item.status === 'string' ? item.status : 'BERLAKU'),
-                enactedDate:
-                  typeof item.enactedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.enactedDate)
-                    ? item.enactedDate
-                    : '-',
-                effectiveDate:
-                  typeof item.effectiveDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.effectiveDate)
-                    ? item.effectiveDate
-                    : '-',
-                summary:
-                  typeof item.summary === 'string' && item.summary.trim()
-                    ? item.summary.trim()
-                    : 'Terdeteksi pembaruan regulasi dari hasil pencarian sumber resmi pemerintah.',
-                sourceUrl: matchingGrounded.url,
-              });
-            });
+                  const matchingGrounded = groundedSources[idx] || groundedSources[0];
+                  if (!matchingGrounded?.url) return;
+
+                  liveAlerts.push({
+                    id: `live-alert-${idx}-${Date.now()}`,
+                    previousCode:
+                      typeof item?.previousCode === 'string'
+                        ? item.previousCode
+                        : 'Regulasi Sebelumnya',
+                    latestCode,
+                    title,
+                    status: normalizeStatus(
+                      typeof item?.status === 'string' ? item.status : 'BERLAKU'
+                    ),
+                    enactedDate:
+                      typeof item?.enactedDate === 'string' &&
+                      /^\d{4}-\d{2}-\d{2}$/.test(item.enactedDate)
+                        ? item.enactedDate
+                        : '-',
+                    effectiveDate:
+                      typeof item?.effectiveDate === 'string' &&
+                      /^\d{4}-\d{2}-\d{2}$/.test(item.effectiveDate)
+                        ? item.effectiveDate
+                        : '-',
+                    summary:
+                      typeof item?.summary === 'string' && item.summary.trim()
+                        ? item.summary.trim()
+                        : 'Terdeteksi pembaruan regulasi dari hasil pencarian sumber resmi pemerintah.',
+                    sourceUrl: matchingGrounded.url,
+                  });
+                });
+              }
+
+              const mergedConfig: RegulationConfigPayload = {
+                ...baseConfig,
+                lastUpdated: verifiedAtIso,
+                regulations: updatedRegulations,
+                lastVerifiedAt: verifiedAtIso,
+                verificationSource: 'GEMINI_SEARCH_GROUNDING',
+                groundedSources,
+              };
+
+              activeBundle = {
+                timestamp: now,
+                config: mergedConfig,
+                verified: true,
+                liveVerified: true,
+                reasonCode: 'OK',
+                verifiedBy: 'GEMINI_SEARCH_GROUNDING',
+                modelUsed: lastModelUsed,
+                attemptedModels,
+                groundedSources,
+                liveAlerts,
+                warningMessage:
+                  groundedSources.length === 0
+                    ? 'Verifikasi AI selesai tanpa tautan sitasi tambahan; tautan portal resmi bawaan digunakan.'
+                    : undefined,
+              };
+              cachedBundle = activeBundle;
+            }
+          } catch (parseErr) {
+            const errMsg = safeErrorMessage(parseErr, 'Gagal memproses respons grounding.');
+            activeBundle = {
+              timestamp: now,
+              config: {
+                ...baseConfig,
+                lastVerifiedAt: undefined,
+                verificationSource: 'SERVER_REGISTRY',
+                groundedSources: [],
+              },
+              verified: false,
+              liveVerified: false,
+              reasonCode: 'GROUNDING_UNAVAILABLE',
+              verifiedBy: 'SERVER_REGISTRY',
+              modelUsed: lastModelUsed,
+              attemptedModels,
+              groundedSources: [],
+              liveAlerts: [],
+              warningMessage: `Grounding tidak dapat diproses (${errMsg}). Menampilkan snapshot ${baseConfig.version}.`,
+            };
           }
-
-          const mergedConfig: RegulationConfigPayload = {
-            ...baseConfig,
-            lastUpdated: verifiedAtIso,
-            regulations: updatedRegulations,
-            lastVerifiedAt: verifiedAtIso,
-            verificationSource: 'GEMINI_SEARCH_GROUNDING',
-            groundedSources,
-          };
-
-          activeBundle = {
-            timestamp: now,
-            config: mergedConfig,
-            verified: true,
-            liveVerified: true,
-            reasonCode: 'OK',
-            verifiedBy: 'GEMINI_SEARCH_GROUNDING',
-            modelUsed: lastModelUsed,
-            attemptedModels,
-            groundedSources,
-            liveAlerts,
-            warningMessage:
-              groundedSources.length === 0
-                ? 'Verifikasi AI selesai tanpa tautan sitasi tambahan; tautan portal resmi bawaan digunakan.'
-                : undefined,
-          };
-          cachedBundle = activeBundle;
         } else {
           const reasonCode: RegulationReasonCode = hitTimeout
             ? 'GROUNDING_SLOW'
             : 'GROUNDING_UNAVAILABLE';
-          const errMsg = lastError instanceof Error ? lastError.message : 'Layanan grounding tidak tersedia';
+          const errMsg = safeErrorMessage(lastError, 'Layanan grounding tidak tersedia.');
 
           activeBundle = {
             timestamp: now,
@@ -653,6 +833,10 @@ Balas HANYA JSON padat tanpa narasi:
       lastVerifiedAt: effectiveLastVerifiedAt,
     }));
 
+    const errorMessage = !activeBundle.liveVerified
+      ? activeBundle.warningMessage || `Verifikasi live tidak tersedia (${activeBundle.reasonCode}).`
+      : undefined;
+
     return res.status(200).json({
       ...activeBundle.config,
       verified: activeBundle.verified,
@@ -661,6 +845,7 @@ Balas HANYA JSON padat tanpa narasi:
       modelUsed: activeBundle.modelUsed,
       attemptedModels: activeBundle.attemptedModels,
       lastVerifiedAt: effectiveLastVerifiedAt,
+      ...(errorMessage ? { errorMessage } : {}),
       sourceUrl: primarySourceUrl,
       officialSources: [
         'https://peraturan.bpk.go.id',
@@ -671,17 +856,44 @@ Balas HANYA JSON padat tanpa narasi:
       verification,
     });
   } catch (fatalErr) {
-    return res.status(500).json({
+    // Never emit an unhandled HTTP 500 crash — always return valid JSON with errorMessage & modelUsed
+    const errorMessage = safeErrorMessage(
+      fatalErr,
+      'Terjadi kendala internal saat memverifikasi regulasi.'
+    );
+    const fallbackConfig = safeCloneBaseConfig();
+    const fallbackBadge = buildHeadlineBadge(
+      fallbackConfig,
+      null,
+      false,
+      'GROUNDING_UNAVAILABLE',
+      false
+    );
+    setJsonHeaders(res);
+    return res.status(200).json({
+      ...fallbackConfig,
       verified: false,
       liveVerified: false,
       reason: 'GROUNDING_UNAVAILABLE',
-      modelUsed: modelCandidates[0],
-      attemptedModels: [],
+      modelUsed: primaryModel,
+      attemptedModels: attemptedModelsForFatal,
       lastVerifiedAt: null,
-      error:
-        fatalErr instanceof Error
-          ? fatalErr.message
-          : 'Terjadi kesalahan internal saat memverifikasi regulasi.',
+      errorMessage,
+      verification: {
+        state: 'CACHE_UNVERIFIED',
+        verified: false,
+        liveVerified: false,
+        reasonCode: 'GROUNDING_UNAVAILABLE',
+        lastVerifiedAt: null,
+        verifiedBy: 'SERVER_REGISTRY',
+        modelUsed: primaryModel,
+        attemptedModels: attemptedModelsForFatal,
+        headlineBadge: fallbackBadge,
+        hasNewerRegulations: false,
+        changeAlerts: [],
+        groundedSources: [],
+        warningMessage: `Verifikasi regulasi dialihkan ke snapshot (${errorMessage}).`,
+      },
     });
   }
 }
