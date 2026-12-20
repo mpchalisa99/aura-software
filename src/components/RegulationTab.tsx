@@ -28,6 +28,8 @@ interface RegulationTabProps {
   endpointUrl: string;
   verificationInfo: RegulationVerificationInfo;
   hasPendingUpdate: boolean;
+  isVerifyingRegulations?: boolean;
+  onReverifyRegulations?: () => void;
   onApplyPendingRegulationUpdate: () => void;
   onUpdateRegulationConfig: (nextConfig: RegulationConfigPayload, status?: SyncStatus) => void;
   onOpenRadarModal: () => void;
@@ -41,6 +43,8 @@ export const RegulationTab: React.FC<RegulationTabProps> = ({
   endpointUrl,
   verificationInfo,
   hasPendingUpdate,
+  isVerifyingRegulations = false,
+  onReverifyRegulations,
   onApplyPendingRegulationUpdate,
   onUpdateRegulationConfig,
   onOpenRadarModal,
@@ -179,20 +183,33 @@ export const RegulationTab: React.FC<RegulationTabProps> = ({
               <div className="flex items-start gap-2">
                 <WifiOff className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                 <div>
-                  <span className="font-bold">MODE CACHE — BELUM DIVERIFIKASI ULANG</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold">MODE CACHE — BELUM DIVERIFIKASI ULANG</span>
+                    {verificationInfo.reasonCode && (
+                      <span className="px-1.5 py-0.5 text-[10px] font-bold bg-amber-400/20 border border-amber-400/60 text-amber-200">
+                        {verificationInfo.reasonCode}
+                      </span>
+                    )}
+                  </div>
                   <span className="block text-[11px] text-amber-100/80 font-sans mt-0.5">
                     {verificationInfo.warningMessage ||
                       'Koneksi ke server verifikasi /api/regulations belum tersedia. Menampilkan cache lokal terakhir tanpa mengklaim status terbaru.'}{' '}
-                    Sinkronisasi terakhir: {formatTimestampID(regulationConfig.lastUpdated)}.
+                    Verifikasi terakhir:{' '}
+                    {verificationInfo.lastVerifiedAt
+                      ? formatTimestampID(verificationInfo.lastVerifiedAt)
+                      : 'Belum pernah terverifikasi live'}
+                    .
                   </span>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={onOpenRadarModal}
-                className="px-3 py-1.5 text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-slate-950 whitespace-nowrap shrink-0"
+                disabled={isVerifyingRegulations}
+                onClick={onReverifyRegulations || onOpenRadarModal}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 whitespace-nowrap shrink-0"
               >
-                Coba Verifikasi Ulang
+                <RefreshCw className={`w-3.5 h-3.5 ${isVerifyingRegulations ? 'animate-spin' : ''}`} />
+                <span>{isVerifyingRegulations ? 'Memverifikasi...' : 'Verifikasi Ulang'}</span>
               </button>
             </div>
           )}

@@ -61,6 +61,7 @@ import {
   ProcurementScheme,
   ProjectProfile,
   RegulationConfigPayload,
+  RegulationReasonCode,
   RegulationVerificationInfo,
   SavedSimulation,
   SyncStatus,
@@ -216,6 +217,7 @@ export default function App() {
 
   const [verificationInfo, setVerificationInfo] = useState<RegulationVerificationInfo>({
     state: 'VERIFYING',
+    verified: false,
     lastVerifiedAt: regulationConfig.lastVerifiedAt || null,
     verifiedBy: 'LOCAL_CACHE',
     headlineBadge: 'MEMVERIFIKASI REGULASI TERBARU...',
@@ -223,6 +225,7 @@ export default function App() {
     changeAlerts: [],
     groundedSources: regulationConfig.groundedSources || [],
   });
+  const [isVerifyingRegulations, setIsVerifyingRegulations] = useState(false);
   const [pendingRegulationPayload, setPendingRegulationPayload] =
     useState<RegulationConfigPayload | null>(null);
 
@@ -400,7 +403,7 @@ export default function App() {
     }
   }, [profile, personnelItems, nonPersonnelItems, financials]);
 
-  // Live On-App-Open Regulation Verification (non-blocking, with honest offline cache fallback)
+  // Live On-App-Open Regulation Verification (non-blocking, accurate error codes, honest timestamps)
   const executeBackgroundRegulationSync = useCallback(
     async (silent = true) => {
       if (syncStatusRef.current === 'CUSTOM OVERRIDE' && silent) {
@@ -410,98 +413,187 @@ export default function App() {
       const currentCfg = regulationConfigRef.current;
       const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
       if (!isOnline) {
+        setIsVerifyingRegulations(false);
         setSyncStatus('OFFLINE CACHE');
         localStorage.setItem(STORAGE_KEYS.SYNC_STATUS, 'OFFLINE CACHE');
         setVerificationInfo({
           state: 'CACHE_UNVERIFIED',
+          verified: false,
+          reasonCode: 'OFFLINE',
           lastVerifiedAt: currentCfg.lastVerifiedAt || null,
           verifiedBy: 'LOCAL_CACHE',
-          headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG | Sync Terakhir: ${formatTimestampID(currentCfg.lastUpdated)}`,
+          headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG (OFFLINE)`,
           hasNewerRegulations: false,
           changeAlerts: [],
           groundedSources: currentCfg.groundedSources || [],
-          warningMessage: 'Perangkat sedang offline. Menampilkan cache lokal terakhir.',
+          warningMessage: 'Perangkat sedang offline. Menampilkan cache lokal terakhir tanpa memperbarui timestamp.',
         });
         return;
       }
 
+      setIsVerifyingRegulations(true);
       setVerificationInfo((prev) => ({
         ...prev,
         state: 'VERIFYING',
       }));
 
+      let failureReason: RegulationReasonCode = 'NETWORK_ERR';
+      let failureDetail =
+        'Tidak dapat terhubung ke endpoint verifikasi regulasi /api/regulations.';
+
       try {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 9500);
+        const timeout = setTimeout(() => controller.abort(), 15500);
         const isApiRegulations = endpointUrl.includes('/api/regulations');
         const activeCodes = currentCfg.regulations
           .filter((r) => r.active)
           .map((r) => r.code);
+        const targetUrl =
+          isApiRegulations && !silent
+            ? `${endpointUrl}${endpointUrl.includes('?') ? '&' : '?'}force=1`
+            : endpointUrl;
 
-        const response = await fetch(endpointUrl, {
-          method: isApiRegulations ? 'POST' : 'GET',
-          signal: controller.signal,
-          headers: isApiRegulations
-            ? { 'Content-Type': 'application/json', Accept: 'application/json' }
-            : { Accept: 'application/json' },
-          body: isApiRegulations
-            ? JSON.stringify({
-                currentVersion: currentCfg.version,
-                activeCodes,
-              })
-            : undefined,
-        });
-        clearTimeout(timeout);
+        let response: Response;
+        try {
+          response = await fetch(targetUrl, {
+            method: isApiRegulations ? 'POST' : 'GET',
+            cache: 'no-store',
+            signal: controller.signal,
+            headers: isApiRegulations
+              ? { 'Content-Type': 'application/json', Accept: 'application/json' }
+              : { Accept: 'application/json' },
+            body: isApiRegulations
+              ? JSON.stringify({
+                  currentVersion: currentCfg.version,
+                  activeCodes,
+                  force: !silent,
+                })
+              : undefined,
+          });
+        } finally {
+          clearTimeout(timeout);
+        }
 
-        if (response.ok) {
-          const data = (await response.json()) as Record<string, unknown> & {
+        if (!response.ok) {
+          failureReason = `HTTP_${response.status}` as RegulationReasonCode;
+          failureDetail = `Server mengembalikan status HTTP ${response.status}.`;
+        } else {
+          type RegulationApiResponse = Record<string, unknown> & {
+            verified?: boolean;
+            reason?: RegulationReasonCode;
+            lastVerifiedAt?: string | null;
             verification?: RegulationVerificationInfo;
           };
-          const check = validateRegulationPayload(data);
-          if (check.valid && check.payload) {
-            const ver = data.verification;
-            const checkedAt = ver?.lastVerifiedAt || new Date().toISOString();
-            const freshPayload: RegulationConfigPayload = {
-              ...check.payload,
-              lastUpdated: checkedAt,
-              lastVerifiedAt: checkedAt,
-              verificationSource: ver?.verifiedBy || 'SERVER_REGISTRY',
-              groundedSources: ver?.groundedSources || [],
-            };
+          let data: RegulationApiResponse | null = null;
+          try {
+            data = (await response.json()) as RegulationApiResponse;
+          } catch {
+            failureReason = 'INVALID_JSON';
+            failureDetail = 'Respons endpoint bukan format JSON yang valid.';
+          }
 
-            if (ver?.hasNewerRegulations && ver.changeAlerts.length > 0) {
-              // Keep current active regulations visible until user confirms upgrade
-              setPendingRegulationPayload(freshPayload);
-              setVerificationInfo(ver);
-              setSyncStatus('SYNCED');
-              localStorage.setItem(STORAGE_KEYS.SYNC_STATUS, 'SYNCED');
-              return;
-            }
+          if (data) {
+            const check = validateRegulationPayload(data);
+            if (!check.valid || !check.payload) {
+              failureReason = 'INVALID_JSON';
+              failureDetail = check.error || 'Skema JSON regulasi tidak valid.';
+            } else {
+              const ver = data.verification;
+              const isVerifiedLive =
+                data.verified === true ||
+                (ver?.verified === true && ver.verifiedBy === 'GEMINI_SEARCH_GROUNDING');
+              const serverReason: RegulationReasonCode =
+                data.reason || ver?.reasonCode || (isVerifiedLive ? 'OK' : 'GROUNDING_ERROR');
 
-            setPendingRegulationPayload(null);
-            setRegulationConfig(freshPayload);
-            setSyncStatus('SYNCED');
-            setVerificationInfo(
-              ver || {
-                state: 'VERIFIED_LIVE',
-                lastVerifiedAt: checkedAt,
-                verifiedBy: 'SERVER_REGISTRY',
-                headlineBadge: `REGULASI TERVERIFIKASI: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(checkedAt)}`,
-                hasNewerRegulations: false,
-                changeAlerts: [],
-                groundedSources: [],
+              // Only update timestamps when verification ACTUALLY succeeded
+              const preservedLastVerifiedAt = isVerifiedLive
+                ? ver?.lastVerifiedAt || data.lastVerifiedAt || new Date().toISOString()
+                : currentCfg.lastVerifiedAt || undefined;
+
+              const freshPayload: RegulationConfigPayload = {
+                ...check.payload,
+                lastUpdated: isVerifiedLive
+                  ? preservedLastVerifiedAt || currentCfg.lastUpdated
+                  : currentCfg.lastUpdated,
+                lastVerifiedAt: preservedLastVerifiedAt,
+                verificationSource: isVerifiedLive
+                  ? ver?.verifiedBy || 'GEMINI_SEARCH_GROUNDING'
+                  : 'SERVER_REGISTRY',
+                groundedSources: isVerifiedLive
+                  ? ver?.groundedSources || []
+                  : currentCfg.groundedSources || [],
+              };
+
+              if (ver?.hasNewerRegulations && ver.changeAlerts.length > 0) {
+                setPendingRegulationPayload(freshPayload);
+                setVerificationInfo({
+                  ...ver,
+                  verified: isVerifiedLive,
+                  reasonCode: serverReason,
+                  lastVerifiedAt: preservedLastVerifiedAt || null,
+                });
+                setSyncStatus(isVerifiedLive ? 'SYNCED' : 'OFFLINE CACHE');
+                localStorage.setItem(
+                  STORAGE_KEYS.SYNC_STATUS,
+                  isVerifiedLive ? 'SYNCED' : 'OFFLINE CACHE'
+                );
+                setIsVerifyingRegulations(false);
+                return;
               }
-            );
-            localStorage.setItem(
-              STORAGE_KEYS.REGULATION_CONFIG,
-              JSON.stringify(freshPayload)
-            );
-            localStorage.setItem(STORAGE_KEYS.SYNC_STATUS, 'SYNCED');
-            return;
+
+              if (isVerifiedLive && preservedLastVerifiedAt) {
+                setPendingRegulationPayload(null);
+                setRegulationConfig(freshPayload);
+                setSyncStatus('SYNCED');
+                setVerificationInfo(
+                  ver
+                    ? {
+                        ...ver,
+                        state: 'VERIFIED_LIVE',
+                        verified: true,
+                        reasonCode: 'OK',
+                        lastVerifiedAt: preservedLastVerifiedAt,
+                      }
+                    : {
+                        state: 'VERIFIED_LIVE',
+                        verified: true,
+                        reasonCode: 'OK',
+                        lastVerifiedAt: preservedLastVerifiedAt,
+                        verifiedBy: 'GEMINI_SEARCH_GROUNDING',
+                        headlineBadge: `REGULASI TERVERIFIKASI: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(preservedLastVerifiedAt)}`,
+                        hasNewerRegulations: false,
+                        changeAlerts: [],
+                        groundedSources: [],
+                      }
+                );
+                localStorage.setItem(
+                  STORAGE_KEYS.REGULATION_CONFIG,
+                  JSON.stringify(freshPayload)
+                );
+                localStorage.setItem(STORAGE_KEYS.SYNC_STATUS, 'SYNCED');
+                setIsVerifyingRegulations(false);
+                return;
+              }
+
+              // Endpoint responded with JSON, but live verification did NOT complete (e.g., MISSING_KEY / TIMEOUT / GROUNDING_ERROR)
+              failureReason = serverReason;
+              failureDetail =
+                ver?.warningMessage ||
+                `Verifikasi live belum selesai (${serverReason}). Data cache lokal tetap digunakan tanpa memperbarui timestamp.`;
+            }
           }
         }
-      } catch {
-        // Fallback strictly to unverified local cache marker
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          (err.name === 'AbortError' || err.message.toLowerCase().includes('abort'))
+        ) {
+          failureReason = 'TIMEOUT';
+          failureDetail = 'Permintaan verifikasi melewati batas waktu (TIMEOUT).';
+        } else {
+          failureReason = 'NETWORK_ERR';
+          failureDetail = 'Gagal menjangkau jaringan atau endpoint /api/regulations.';
+        }
       }
 
       const fallbackCfg = regulationConfigRef.current;
@@ -509,15 +601,17 @@ export default function App() {
       localStorage.setItem(STORAGE_KEYS.SYNC_STATUS, 'OFFLINE CACHE');
       setVerificationInfo({
         state: 'CACHE_UNVERIFIED',
+        verified: false,
+        reasonCode: failureReason,
         lastVerifiedAt: fallbackCfg.lastVerifiedAt || null,
         verifiedBy: 'LOCAL_CACHE',
-        headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG | Sync Terakhir: ${formatTimestampID(fallbackCfg.lastUpdated)}`,
+        headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG (${failureReason})`,
         hasNewerRegulations: false,
         changeAlerts: [],
         groundedSources: fallbackCfg.groundedSources || [],
-        warningMessage:
-          'Tidak dapat terhubung ke endpoint verifikasi regulasi /api/regulations. Data cache lokal belum diverifikasi ulang.',
+        warningMessage: failureDetail,
       });
+      setIsVerifyingRegulations(false);
     },
     [endpointUrl]
   );
@@ -535,13 +629,17 @@ export default function App() {
     };
     const handleOffline = () => {
       const currentCfg = regulationConfigRef.current;
+      setIsVerifyingRegulations(false);
       setSyncStatus('OFFLINE CACHE');
       localStorage.setItem(STORAGE_KEYS.SYNC_STATUS, 'OFFLINE CACHE');
       setVerificationInfo((prev) => ({
         ...prev,
         state: 'CACHE_UNVERIFIED',
+        verified: false,
+        reasonCode: 'OFFLINE',
         verifiedBy: 'LOCAL_CACHE',
-        headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG | Sync Terakhir: ${formatTimestampID(currentCfg.lastUpdated)}`,
+        lastVerifiedAt: currentCfg.lastVerifiedAt || null,
+        headlineBadge: 'MODE CACHE — BELUM DIVERIFIKASI ULANG (OFFLINE)',
         warningMessage: 'Koneksi terputus. Menampilkan cache lokal terakhir.',
       }));
     };
@@ -599,21 +697,31 @@ export default function App() {
     if (verification) {
       setVerificationInfo(verification);
     } else if (status === 'SYNCED') {
+      const isLive = newConfig.verificationSource === 'GEMINI_SEARCH_GROUNDING';
       setVerificationInfo({
-        state: 'VERIFIED_LIVE',
-        lastVerifiedAt: newConfig.lastVerifiedAt || newConfig.lastUpdated,
+        state: isLive ? 'VERIFIED_LIVE' : 'CACHE_UNVERIFIED',
+        verified: isLive,
+        reasonCode: isLive ? 'OK' : 'MISSING_KEY',
+        lastVerifiedAt: isLive ? newConfig.lastVerifiedAt || null : null,
         verifiedBy: newConfig.verificationSource || 'SERVER_REGISTRY',
-        headlineBadge: `REGULASI TERVERIFIKASI: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(newConfig.lastUpdated)}`,
+        headlineBadge: isLive
+          ? `REGULASI TERVERIFIKASI: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(newConfig.lastVerifiedAt || newConfig.lastUpdated)}`
+          : 'MODE CACHE — BELUM DIVERIFIKASI ULANG (SERVER_REGISTRY)',
         hasNewerRegulations: false,
         changeAlerts: [],
         groundedSources: newConfig.groundedSources || [],
+        warningMessage: isLive
+          ? undefined
+          : 'Registri bawaan server dimuat tanpa pemindaian web live.',
       });
     } else if (status === 'OFFLINE CACHE') {
       setVerificationInfo({
         state: 'CACHE_UNVERIFIED',
+        verified: false,
+        reasonCode: 'NETWORK_ERR',
         lastVerifiedAt: newConfig.lastVerifiedAt || null,
         verifiedBy: 'LOCAL_CACHE',
-        headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG | Sync Terakhir: ${formatTimestampID(newConfig.lastUpdated)}`,
+        headlineBadge: 'MODE CACHE — BELUM DIVERIFIKASI ULANG (NETWORK_ERR)',
         hasNewerRegulations: false,
         changeAlerts: [],
         groundedSources: newConfig.groundedSources || [],
@@ -622,9 +730,11 @@ export default function App() {
     } else if (status === 'CUSTOM OVERRIDE') {
       setVerificationInfo({
         state: 'CACHE_UNVERIFIED',
+        verified: false,
+        reasonCode: 'CUSTOM_OVERRIDE',
         lastVerifiedAt: newConfig.lastVerifiedAt || null,
         verifiedBy: 'LOCAL_CACHE',
-        headlineBadge: `MODE KUSTOM LOKAL (${newConfig.version}) — BELUM DIVERIFIKASI SERVER | Edit: ${formatTimestampID(newConfig.lastUpdated)}`,
+        headlineBadge: `MODE KUSTOM LOKAL (${newConfig.version})`,
         hasNewerRegulations: false,
         changeAlerts: [],
         groundedSources: newConfig.groundedSources || [],
@@ -652,7 +762,8 @@ export default function App() {
 
   const handleApplyPendingRegulationUpdate = () => {
     if (!pendingRegulationPayload) return;
-    const verifiedAt = pendingRegulationPayload.lastVerifiedAt || new Date().toISOString();
+    const isVerifiedLive = verificationInfo.verified === true;
+    const verifiedAt = isVerifiedLive ? pendingRegulationPayload.lastVerifiedAt || null : null;
     const remainingAlerts = verificationInfo.changeAlerts.filter(
       (alert) =>
         !pendingRegulationPayload.regulations.some(
@@ -662,23 +773,30 @@ export default function App() {
         )
     );
     const hasRemaining = remainingAlerts.length > 0;
-    const labelPrefix =
-      verificationInfo.verifiedBy === 'GEMINI_SEARCH_GROUNDING'
-        ? 'REGULASI TERVERIFIKASI'
-        : 'REGULASI ACUAN SERVER';
+    const reasonCode: RegulationReasonCode = isVerifiedLive
+      ? 'OK'
+      : verificationInfo.reasonCode || 'MISSING_KEY';
     const updatedInfo: RegulationVerificationInfo = {
       ...verificationInfo,
-      state: hasRemaining ? 'UPDATE_AVAILABLE' : 'VERIFIED_LIVE',
+      state: hasRemaining
+        ? 'UPDATE_AVAILABLE'
+        : isVerifiedLive
+        ? 'VERIFIED_LIVE'
+        : 'CACHE_UNVERIFIED',
+      verified: isVerifiedLive,
+      reasonCode,
       hasNewerRegulations: hasRemaining,
       changeAlerts: remainingAlerts,
       lastVerifiedAt: verifiedAt,
       headlineBadge: hasRemaining
         ? verificationInfo.headlineBadge
-        : `${labelPrefix}: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(verifiedAt)}`,
+        : isVerifiedLive && verifiedAt
+        ? `REGULASI TERVERIFIKASI: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(verifiedAt)}`
+        : `MODE CACHE — BELUM DIVERIFIKASI ULANG (${reasonCode})`,
     };
     handleApplySyncedConfig(
       pendingRegulationPayload,
-      'SYNCED',
+      isVerifiedLive ? 'SYNCED' : 'OFFLINE CACHE',
       `Acuan regulasi berhasil diperbarui ke ${pendingRegulationPayload.version} (Perpres 46/2025, Perlem LKPP 3/2026, PMK 32/2025 & PMK 54/2026).`,
       updatedInfo
     );
@@ -990,33 +1108,8 @@ export default function App() {
                 Kalkulator Taktis, Sistem Audit Kepatuhan AI &amp; Kertas Kerja HPS/RAB Pengadaan Sistem Informasi Berbasis Basis Data Regulasi Resmi Pemerintah
               </p>
 
-              {/* Unboxed Tactical Telemetry Readout Strip */}
+              {/* Unboxed Tactical Telemetry Readout Strip (clean metadata without duplicate status badge) */}
               <div className="pt-1 flex flex-wrap items-center lg:justify-center gap-x-3 gap-y-1.5 text-xs font-mono text-slate-300">
-                <span
-                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 border font-semibold ${
-                    verificationInfo.state === 'UPDATE_AVAILABLE'
-                      ? 'border-rose-400/60 bg-rose-950/60 text-rose-200'
-                      : verificationInfo.state === 'CACHE_UNVERIFIED'
-                      ? 'border-amber-400/60 bg-amber-950/60 text-amber-200'
-                      : verificationInfo.state === 'VERIFYING'
-                      ? 'border-cyan-400/50 bg-cyan-950/50 text-cyan-200'
-                      : 'border-emerald-400/50 bg-emerald-950/50 text-emerald-300'
-                  }`}
-                >
-                  {verificationInfo.state === 'UPDATE_AVAILABLE' ? (
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  ) : verificationInfo.state === 'CACHE_UNVERIFIED' ? (
-                    <WifiOff className="w-3.5 h-3.5 shrink-0" />
-                  ) : verificationInfo.state === 'VERIFYING' ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  ) : (
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span>{verificationInfo.headlineBadge}</span>
-                </span>
-                <span aria-hidden="true" className="text-slate-600">
-                  /
-                </span>
                 <span className="text-amber-300">
                   VERSI: {regulationConfig.version}
                 </span>
@@ -1110,32 +1203,108 @@ export default function App() {
           </div>
         </section>
 
-        {/* Live Regulation Update Alert Banner */}
-        {verificationInfo.hasNewerRegulations && verificationInfo.changeAlerts.length > 0 && (
-          <div className="bg-rose-950/60 border border-rose-400/60 p-4 space-y-2.5 no-print">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-              <div className="flex items-start gap-2.5">
-                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-                <div>
-                  <div className="text-xs font-mono font-bold text-rose-200">
-                    PERINGATAN PEMBARUAN REGULASI: ACUAN LAMA TERDETEKSI ({verificationInfo.changeAlerts.length} PERUBAHAN)
-                  </div>
-                  <p className="text-xs text-slate-200 mt-0.5">
-                    Sistem mendeteksi peraturan pemerintah yang lebih baru atau menggantikan rujukan yang sedang aktif di aplikasi. Klik tombol pembaruan untuk menyelaraskan dasar hukum HPS/RAB.
-                  </p>
+        {/* SINGLE UNIFIED HUD REGULATION VERIFICATION BANNER */}
+        <section
+          aria-live="polite"
+          aria-label="Status Verifikasi Regulasi"
+          className={`p-3.5 sm:px-4 sm:py-3 border no-print ${
+            verificationInfo.hasNewerRegulations && verificationInfo.changeAlerts.length > 0
+              ? 'bg-rose-950/60 border-rose-400/60'
+              : verificationInfo.state === 'CACHE_UNVERIFIED'
+              ? 'bg-amber-950/55 border-amber-400/55'
+              : verificationInfo.state === 'VERIFYING'
+              ? 'bg-cyan-950/45 border-cyan-400/50'
+              : 'bg-emerald-950/40 border-emerald-400/45'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
+              {verificationInfo.hasNewerRegulations && verificationInfo.changeAlerts.length > 0 ? (
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              ) : verificationInfo.state === 'CACHE_UNVERIFIED' ? (
+                <WifiOff className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              ) : verificationInfo.state === 'VERIFYING' ? (
+                <RefreshCw className="w-4 h-4 text-cyan-300 animate-spin shrink-0 mt-0.5" />
+              ) : (
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-mono font-bold">
+                  <span
+                    className={
+                      verificationInfo.hasNewerRegulations && verificationInfo.changeAlerts.length > 0
+                        ? 'text-rose-200'
+                        : verificationInfo.state === 'CACHE_UNVERIFIED'
+                        ? 'text-amber-200'
+                        : verificationInfo.state === 'VERIFYING'
+                        ? 'text-cyan-200'
+                        : 'text-emerald-300'
+                    }
+                  >
+                    {verificationInfo.state === 'VERIFYING'
+                      ? 'MEMVERIFIKASI REGULASI RESMI TERBARU...'
+                      : verificationInfo.hasNewerRegulations && verificationInfo.changeAlerts.length > 0
+                      ? `PERINGATAN PEMBARUAN REGULASI: ${verificationInfo.changeAlerts.length} PERUBAHAN TERDETEKSI`
+                      : verificationInfo.state === 'CACHE_UNVERIFIED'
+                      ? 'MODE CACHE — BELUM DIVERIFIKASI ULANG'
+                      : verificationInfo.headlineBadge}
+                  </span>
+                  {verificationInfo.state === 'CACHE_UNVERIFIED' && verificationInfo.reasonCode && (
+                    <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold bg-amber-400/20 border border-amber-400/60 text-amber-200">
+                      {verificationInfo.reasonCode}
+                    </span>
+                  )}
                 </div>
+                <p className="text-[11px] font-mono text-slate-300 leading-snug">
+                  {verificationInfo.hasNewerRegulations && verificationInfo.changeAlerts.length > 0
+                    ? 'Sistem mendeteksi peraturan pemerintah yang lebih baru atau menggantikan rujukan yang sedang aktif.'
+                    : verificationInfo.state === 'CACHE_UNVERIFIED'
+                    ? `${verificationInfo.warningMessage || 'Verifikasi live belum tersedia.'} · Verifikasi terakhir: ${
+                        verificationInfo.lastVerifiedAt
+                          ? formatTimestampID(verificationInfo.lastVerifiedAt)
+                          : 'Belum pernah terverifikasi live'
+                      }`
+                    : verificationInfo.state === 'VERIFYING'
+                    ? 'Menghubungi endpoint /api/regulations (tanpa cache Service Worker)...'
+                    : `Sumber: ${
+                        verificationInfo.verifiedBy === 'GEMINI_SEARCH_GROUNDING'
+                          ? `Google Search Grounding (${verificationInfo.modelUsed || 'gemini-2.5-flash'})`
+                          : 'Registri Server'
+                      }${
+                        verificationInfo.lastVerifiedAt
+                          ? ` · Cek terakhir: ${formatTimestampID(verificationInfo.lastVerifiedAt)}`
+                          : ''
+                      }`}
+                </p>
               </div>
-              {pendingRegulationPayload && (
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {verificationInfo.hasNewerRegulations && pendingRegulationPayload && (
                 <button
                   type="button"
                   onClick={handleApplyPendingRegulationUpdate}
-                  className="px-4 py-2 text-xs font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 transition-colors whitespace-nowrap shrink-0"
+                  className="px-3.5 py-1.5 text-xs font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 transition-colors whitespace-nowrap"
                 >
                   PERBARUI ACUAN REGULASI
                 </button>
               )}
+              <button
+                type="button"
+                disabled={isVerifyingRegulations}
+                onClick={() => executeBackgroundRegulationSync(false)}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-mono font-bold bg-[#0c1c38] hover:bg-[#142d57] disabled:opacity-60 text-cyan-200 border border-cyan-400/45 transition-colors whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isVerifyingRegulations ? 'animate-spin' : ''}`}
+                />
+                <span>{isVerifyingRegulations ? 'Memverifikasi...' : 'Verifikasi Ulang'}</span>
+              </button>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+          </div>
+
+          {verificationInfo.hasNewerRegulations && verificationInfo.changeAlerts.length > 0 && (
+            <div className="mt-3 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
               {verificationInfo.changeAlerts.map((alert) => (
                 <div
                   key={alert.id}
@@ -1161,28 +1330,8 @@ export default function App() {
                 </div>
               ))}
             </div>
-          </div>
-        )}
-
-        {/* Offline / Cache Unverified Warning Banner */}
-        {verificationInfo.state === 'CACHE_UNVERIFIED' && (
-          <div className="bg-amber-950/55 border border-amber-400/55 px-4 py-2.5 text-xs font-mono text-amber-200 flex flex-wrap items-center justify-between gap-2 no-print">
-            <div className="flex items-center gap-2">
-              <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>
-                MODE CACHE — BELUM DIVERIFIKASI ULANG · Sinkronisasi terakhir:{' '}
-                {formatTimestampID(regulationConfig.lastUpdated)}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => executeBackgroundRegulationSync(false)}
-              className="px-3 py-1 text-[11px] font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 whitespace-nowrap"
-            >
-              Verifikasi Ulang
-            </button>
-          </div>
-        )}
+          )}
+        </section>
 
         {syncNotice && (
           <div className="bg-cyan-950/80 border border-amber-400/50 px-4 py-2.5 text-xs font-mono text-cyan-100 flex items-center justify-between">
@@ -1621,6 +1770,8 @@ export default function App() {
             endpointUrl={endpointUrl}
             verificationInfo={verificationInfo}
             hasPendingUpdate={Boolean(pendingRegulationPayload)}
+            isVerifyingRegulations={isVerifyingRegulations}
+            onReverifyRegulations={() => executeBackgroundRegulationSync(false)}
             onApplyPendingRegulationUpdate={handleApplyPendingRegulationUpdate}
             onUpdateRegulationConfig={(nextCfg, status = 'CUSTOM OVERRIDE') =>
               handleApplySyncedConfig(

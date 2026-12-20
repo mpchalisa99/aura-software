@@ -52,8 +52,22 @@ export type RegulationVerificationState =
   | 'UPDATE_AVAILABLE'
   | 'CACHE_UNVERIFIED';
 
+export type RegulationReasonCode =
+  | 'OK'
+  | 'MISSING_KEY'
+  | 'TIMEOUT'
+  | 'NETWORK_ERR'
+  | 'OFFLINE'
+  | 'INVALID_JSON'
+  | 'GROUNDING_ERROR'
+  | 'INTERNAL_ERR'
+  | `HTTP_${number}`
+  | 'CUSTOM_OVERRIDE';
+
 export interface RegulationVerificationInfo {
   state: RegulationVerificationState;
+  verified?: boolean;
+  reasonCode?: RegulationReasonCode;
   lastVerifiedAt: string | null;
   verifiedBy: 'GEMINI_SEARCH_GROUNDING' | 'SERVER_REGISTRY' | 'LOCAL_CACHE';
   modelUsed?: string;

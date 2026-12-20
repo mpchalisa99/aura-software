@@ -3,6 +3,7 @@ import { CheckCircle2, Globe, RefreshCw, RotateCcw, ShieldAlert, Wifi, WifiOff, 
 import { DEFAULT_REGULATION_CONFIG, DEFAULT_REMOTE_ENDPOINT } from '../data/defaultRegulations';
 import {
   RegulationConfigPayload,
+  RegulationReasonCode,
   RegulationVerificationInfo,
   SyncStatus,
 } from '../types/aura';
@@ -73,10 +74,18 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
 
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 11000);
+      const timeout = setTimeout(() => controller.abort(), 15500);
 
-      let fetchedData: (Record<string, unknown> & { verification?: RegulationVerificationInfo }) | null = null;
-      let usedRemote = false;
+      let fetchedData:
+        | (Record<string, unknown> & {
+            verified?: boolean;
+            reason?: RegulationReasonCode;
+            lastVerifiedAt?: string | null;
+            verification?: RegulationVerificationInfo;
+          })
+        | null = null;
+      let reasonCode: RegulationReasonCode = 'NETWORK_ERR';
+      let failureDetail = 'Endpoint verifikasi tidak terjangkau atau timeout.';
 
       try {
         const isApiReg = urlInput.includes('/api/regulations');
@@ -84,6 +93,7 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
           isApiReg ? `${urlInput}${urlInput.includes('?') ? '&' : '?'}force=1` : urlInput,
           {
             method: isApiReg ? 'POST' : 'GET',
+            cache: 'no-store',
             signal: controller.signal,
             headers: isApiReg
               ? { 'Content-Type': 'application/json', Accept: 'application/json' }
@@ -97,102 +107,132 @@ export const RadarSyncModal: React.FC<RadarSyncModalProps> = ({
               : undefined,
           }
         );
-        clearTimeout(timeout);
-        if (response.ok) {
-          fetchedData = await response.json();
-          usedRemote = true;
+        if (!response.ok) {
+          reasonCode = `HTTP_${response.status}` as RegulationReasonCode;
+          failureDetail = `Server mengembalikan status HTTP ${response.status}.`;
+        } else {
+          try {
+            fetchedData = await response.json();
+          } catch {
+            reasonCode = 'INVALID_JSON';
+            failureDetail = 'Respons endpoint bukan format JSON valid.';
+          }
         }
-      } catch {
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          (err.name === 'AbortError' || err.message.toLowerCase().includes('abort'))
+        ) {
+          reasonCode = 'TIMEOUT';
+          failureDetail = 'Permintaan verifikasi melewati batas waktu (TIMEOUT).';
+        } else {
+          reasonCode = 'NETWORK_ERR';
+          failureDetail = 'Gagal menjangkau jaringan atau endpoint.';
+        }
+      } finally {
         clearTimeout(timeout);
-        usedRemote = false;
       }
 
       setScanProgress(82);
 
-      if (usedRemote && fetchedData) {
+      if (fetchedData) {
         const validation = validateRegulationPayload(fetchedData);
         if (validation.valid && validation.payload) {
           const verification = fetchedData.verification;
-          const verifiedAt = verification?.lastVerifiedAt || new Date().toISOString();
-          const updatedPayload: RegulationConfigPayload = {
-            ...validation.payload,
-            lastUpdated: verifiedAt,
-            lastVerifiedAt: verifiedAt,
-            verificationSource: verification?.verifiedBy || 'SERVER_REGISTRY',
-            groundedSources: verification?.groundedSources || [],
-          };
-          setScanProgress(100);
-          setScanLog((prev) => [
-            ...prev,
-            `Verifikasi selesai: ${updatedPayload.version} (${updatedPayload.regulations.length} regulasi, ${updatedPayload.roleTariffs.length} tarif peran).`,
-            verification?.verifiedBy === 'GEMINI_SEARCH_GROUNDING'
-              ? `Google Search Grounding aktif (${verification.groundedSources.length} sumber resmi terverifikasi).`
-              : verification?.warningMessage || 'Registri hukum mutakhir server berhasil dimuat.',
-            `Waktu cek terakhir: ${formatTimestampID(verifiedAt)}`,
-          ]);
-          const remainingAlerts = verification
-            ? verification.changeAlerts.filter(
-                (alert) =>
-                  !updatedPayload.regulations.some(
-                    (r) =>
-                      r.active &&
-                      r.code.toLowerCase().includes(alert.latestCode.toLowerCase())
-                  )
-              )
-            : [];
-          const hasRemaining = remainingAlerts.length > 0;
-          const resolvedVerification: RegulationVerificationInfo | undefined = verification
-            ? {
-                ...verification,
-                state: hasRemaining ? 'UPDATE_AVAILABLE' : 'VERIFIED_LIVE',
-                hasNewerRegulations: hasRemaining,
-                changeAlerts: remainingAlerts,
-                headlineBadge: hasRemaining
-                  ? verification.headlineBadge
-                  : `${verification.verifiedBy === 'GEMINI_SEARCH_GROUNDING' ? 'REGULASI TERVERIFIKASI' : 'REGULASI ACUAN SERVER'}: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(verifiedAt)}`,
-              }
-            : undefined;
-          onApplySyncedConfig(
-            updatedPayload,
-            'SYNCED',
-            verification?.hasNewerRegulations
-              ? `Pembaruan regulasi diterapkan (${updatedPayload.version}).`
-              : `Regulasi terverifikasi (${updatedPayload.version})`,
-            resolvedVerification
-          );
-          setIsScanning(false);
-          return;
+          const isVerifiedLive =
+            fetchedData.verified === true ||
+            (verification?.verified === true &&
+              verification.verifiedBy === 'GEMINI_SEARCH_GROUNDING');
+          const serverReason: RegulationReasonCode =
+            fetchedData.reason || verification?.reasonCode || (isVerifiedLive ? 'OK' : 'GROUNDING_ERROR');
+
+          if (isVerifiedLive) {
+            const verifiedAt =
+              verification?.lastVerifiedAt || fetchedData.lastVerifiedAt || new Date().toISOString();
+            const updatedPayload: RegulationConfigPayload = {
+              ...validation.payload,
+              lastUpdated: verifiedAt,
+              lastVerifiedAt: verifiedAt,
+              verificationSource: verification?.verifiedBy || 'GEMINI_SEARCH_GROUNDING',
+              groundedSources: verification?.groundedSources || [],
+            };
+            const remainingAlerts = verification
+              ? verification.changeAlerts.filter(
+                  (alert) =>
+                    !updatedPayload.regulations.some(
+                      (r) =>
+                        r.active &&
+                        r.code.toLowerCase().includes(alert.latestCode.toLowerCase())
+                    )
+                )
+              : [];
+            const hasRemaining = remainingAlerts.length > 0;
+            const resolvedVerification: RegulationVerificationInfo | undefined = verification
+              ? {
+                  ...verification,
+                  state: hasRemaining ? 'UPDATE_AVAILABLE' : 'VERIFIED_LIVE',
+                  verified: true,
+                  reasonCode: 'OK',
+                  lastVerifiedAt: verifiedAt,
+                  hasNewerRegulations: hasRemaining,
+                  changeAlerts: remainingAlerts,
+                  headlineBadge: hasRemaining
+                    ? verification.headlineBadge
+                    : `REGULASI TERVERIFIKASI: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(verifiedAt)}`,
+                }
+              : undefined;
+
+            setScanProgress(100);
+            setScanLog((prev) => [
+              ...prev,
+              `Verifikasi live sukses: ${updatedPayload.version} (${updatedPayload.regulations.length} regulasi, ${updatedPayload.roleTariffs.length} tarif peran).`,
+              `Google Search Grounding aktif (${verification?.groundedSources.length || 0} sumber resmi terverifikasi).`,
+              `Waktu verifikasi: ${formatTimestampID(verifiedAt)}`,
+            ]);
+            onApplySyncedConfig(
+              updatedPayload,
+              'SYNCED',
+              `Regulasi terverifikasi live (${updatedPayload.version})`,
+              resolvedVerification
+            );
+            setIsScanning(false);
+            return;
+          }
+
+          reasonCode = serverReason;
+          failureDetail =
+            verification?.warningMessage ||
+            `Verifikasi live belum berhasil (${serverReason}). Timestamp verifikasi tidak diperbarui.`;
         } else {
-          setScanLog((prev) => [
-            ...prev,
-            `Validasi JSON jarak jauh gagal: ${validation.error}. Mempertahankan cache lokal tanpa klaim terbaru.`,
-          ]);
+          reasonCode = 'INVALID_JSON';
+          failureDetail = `Validasi JSON gagal: ${validation.error}.`;
         }
       }
 
-      // Honest offline fallback — never claim latest verified status when unreachable
+      // Honest fallback — never claim latest verified status or bump timestamp on failure
       const cacheInfo: RegulationVerificationInfo = {
         state: 'CACHE_UNVERIFIED',
+        verified: false,
+        reasonCode,
         lastVerifiedAt: currentConfig.lastVerifiedAt || null,
         verifiedBy: 'LOCAL_CACHE',
-        headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG | Sync Terakhir: ${formatTimestampID(currentConfig.lastUpdated)}`,
+        headlineBadge: `MODE CACHE — BELUM DIVERIFIKASI ULANG (${reasonCode})`,
         hasNewerRegulations: false,
         changeAlerts: [],
         groundedSources: currentConfig.groundedSources || [],
-        warningMessage: 'Endpoint verifikasi tidak terjangkau atau timeout. Menggunakan cache lokal terakhir.',
+        warningMessage: failureDetail,
       };
 
       setScanProgress(100);
       setScanLog((prev) => [
         ...prev,
-        'Endpoint tidak terjangkau (timeout/offline).',
-        'MODE CACHE — BELUM DIVERIFIKASI ULANG.',
-        `Menampilkan cache tersimpan terakhir: ${formatTimestampID(currentConfig.lastUpdated)}`,
+        `Gagal verifikasi live [${reasonCode}]: ${failureDetail}`,
+        'MODE CACHE — BELUM DIVERIFIKASI ULANG (timestamp tidak diubah).',
       ]);
       onApplySyncedConfig(
         currentConfig,
         'OFFLINE CACHE',
-        'MODE CACHE — BELUM DIVERIFIKASI ULANG (koneksi gagal).',
+        `MODE CACHE — BELUM DIVERIFIKASI ULANG (${reasonCode}).`,
         cacheInfo
       );
     } finally {

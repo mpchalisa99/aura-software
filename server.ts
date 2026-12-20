@@ -14,7 +14,19 @@ async function startServer() {
 
   // Live Regulation Verification & Grounded Official Legal Database Endpoint
   app.all('/api/regulations', async (req, res) => {
-    await regulationsHandler(req, res);
+    try {
+      await regulationsHandler(req, res);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(500).json({
+          verified: false,
+          reason: 'INTERNAL_ERR',
+          error: err instanceof Error ? err.message : 'Kesalahan internal endpoint /api/regulations.',
+        });
+      }
+    }
   });
 
   // Serverless-compatible AI & Deterministic Audit Endpoint
