@@ -1,16 +1,541 @@
-import { GoogleGenAI } from '@google/genai';
+// Self-contained Vercel serverless endpoint (/var/task/api/regulations.js).
+// ZERO top-level runtime imports so Node ESM can never fail with ERR_MODULE_NOT_FOUND.
+// @google/genai is loaded dynamically inside the grounding block and caught defensively.
 import type { Request, Response } from 'express';
-import { DEFAULT_REGULATION_CONFIG } from '../src/data/defaultRegulations';
-import {
-  GroundedSourceLink,
-  RegulationChangeAlert,
-  RegulationConfigPayload,
-  RegulationLegalStatus,
-  RegulationReasonCode,
-  RegulationReference,
-  RegulationVerificationInfo,
-} from '../src/types/aura';
-import { getGeminiModelCandidates, isModelNotFoundError } from './_geminiConfig';
+
+// Local standalone types (erased at compile time — zero runtime imports)
+type RegulationLegalStatus = 'BERLAKU' | 'DIUBAH' | 'DICABUT';
+
+type RegulationReasonCode =
+  | 'OK'
+  | 'MISSING_KEY'
+  | 'TIMEOUT'
+  | 'GROUNDING_SLOW'
+  | 'GROUNDING_UNAVAILABLE'
+  | 'NETWORK_ERR'
+  | 'INVALID_JSON'
+  | 'HTTP_404'
+  | 'HTTP_405'
+  | 'HTTP_500'
+  | `HTTP_${number}`;
+
+interface GroundedSourceLink {
+  title: string;
+  url: string;
+}
+
+interface RegulationReference {
+  id: string;
+  code: string;
+  title: string;
+  issuer: string;
+  year: number;
+  category: 'Perpres' | 'LKPP' | 'SBM Kemenkeu' | 'Standar Industri' | 'Perpajakan';
+  summary: string;
+  active: boolean;
+  enactedDate?: string;
+  effectiveDate?: string;
+  status?: RegulationLegalStatus;
+  supersededBy?: string;
+  sourceUrl?: string;
+  legalBasisNote?: string;
+}
+
+interface RoleTariffEntry {
+  id: string;
+  code: string;
+  roleName: string;
+  category:
+    | 'Management & Analysis'
+    | 'Engineering & Development'
+    | 'Data, AI & Security'
+    | 'Quality & Documentation';
+  rates: {
+    Junior: number;
+    Middle: number;
+    Senior: number;
+    'Lead / Principal': number;
+  };
+  standardReference: string;
+  description: string;
+}
+
+interface NonPersonnelStandardEntry {
+  id: string;
+  category: string;
+  name: string;
+  unit: string;
+  defaultUnitPrice: number;
+  referenceNote: string;
+}
+
+interface RegulationConfigPayload {
+  version: string;
+  lastUpdated: string;
+  sourceAuthority: string;
+  defaultPpnPercent: number;
+  recommendedOverheadRange: [number, number];
+  regulations: RegulationReference[];
+  roleTariffs: RoleTariffEntry[];
+  nonPersonnelStandards: NonPersonnelStandardEntry[];
+  lastVerifiedAt?: string;
+  verificationSource?: 'GEMINI_SEARCH_GROUNDING' | 'SERVER_REGISTRY' | 'CLIENT_CACHE';
+  groundedSources?: GroundedSourceLink[];
+}
+
+interface RegulationChangeAlert {
+  id: string;
+  previousCode: string;
+  latestCode: string;
+  title: string;
+  status: RegulationLegalStatus;
+  enactedDate: string;
+  effectiveDate: string;
+  summary: string;
+  sourceUrl: string;
+}
+
+interface RegulationVerificationInfo {
+  state: 'VERIFYING' | 'VERIFIED_LIVE' | 'UPDATE_AVAILABLE' | 'CACHE_UNVERIFIED';
+  verified: boolean;
+  liveVerified: boolean;
+  reasonCode: RegulationReasonCode;
+  lastVerifiedAt: string | null;
+  verifiedBy: 'GEMINI_SEARCH_GROUNDING' | 'SERVER_REGISTRY' | 'CLIENT_CACHE';
+  modelUsed?: string;
+  attemptedModels?: string[];
+  headlineBadge: string;
+  hasNewerRegulations: boolean;
+  changeAlerts: RegulationChangeAlert[];
+  groundedSources: GroundedSourceLink[];
+  warningMessage?: string;
+}
+
+// Inline default regulation & fallback tariff registry (REG-PBJ-2026.09)
+const DEFAULT_REGULATION_CONFIG: RegulationConfigPayload = {
+  version: 'REG-PBJ-2026.09',
+  lastUpdated: '2026-09-22T09:00:00+07:00',
+  sourceAuthority:
+    'Diskomlekau · Perpres 46/2025, Perlem LKPP 3/2026 & SBM PMK 32/2025–54/2026',
+  defaultPpnPercent: 11,
+  recommendedOverheadRange: [10, 15],
+  regulations: [
+    {
+      id: 'reg-perpres-46-2025',
+      code: 'Perpres No. 46 Tahun 2025',
+      title:
+        'Perubahan Kedua atas Peraturan Presiden Nomor 16 Tahun 2018 tentang Pengadaan Barang/Jasa Pemerintah',
+      issuer: 'Pemerintah Republik Indonesia',
+      year: 2025,
+      category: 'Perpres',
+      summary:
+        'Pembaruan utama atas Perpres No. 16 Tahun 2018 dan Perpres No. 12 Tahun 2021. Memperkuat tata kelola penyusunan HPS, penguatan P3DN, digitalisasi pengadaan berbasis data, serta ketentuan pengadaan barang/jasa pemerintah yang berlaku aktif.',
+      active: true,
+      enactedDate: '2025-04-30',
+      effectiveDate: '2025-04-30',
+      status: 'BERLAKU',
+      sourceUrl: 'https://peraturan.bpk.go.id',
+      legalBasisNote: 'LN RI Tahun 2025 Nomor 67 · Memperbarui Perpres No. 12 Tahun 2021',
+    },
+    {
+      id: 'reg-lkpp-3-2026',
+      code: 'Peraturan LKPP No. 3 Tahun 2026',
+      title:
+        'Pedoman Persiapan dan Pelaksanaan Pengadaan Barang/Jasa Pemerintah Melalui Penyedia',
+      issuer: 'Lembaga Kebijakan Pengadaan Barang/Jasa Pemerintah (LKPP)',
+      year: 2026,
+      category: 'LKPP',
+      summary:
+        'Pedoman terbaru pelaksanaan pengadaan melalui penyedia termasuk tata cara penyusunan HPS dan jasa konsultansi/pengembangan sistem informasi berbasis Man-Month (OB). Mencabut Peraturan LKPP No. 12 Tahun 2021 beserta perubahannya (Peraturan LKPP No. 4 Tahun 2024).',
+      active: true,
+      enactedDate: '2026-09-22',
+      effectiveDate: '2026-09-22',
+      status: 'BERLAKU',
+      sourceUrl: 'https://jdih.lkpp.go.id',
+      legalBasisNote: 'BNRI Tahun 2026 Nomor 663 · Mencabut Perlem LKPP No. 12 Tahun 2021',
+    },
+    {
+      id: 'reg-pmk-54-2026',
+      code: 'PMK No. 54 Tahun 2026',
+      title: 'Standar Biaya Masukan (Berlaku Mulai 31 Juli 2026)',
+      issuer: 'Kementerian Keuangan RI',
+      year: 2026,
+      category: 'SBM Kemenkeu',
+      summary:
+        'Standar Biaya Masukan terbaru yang meliputi satuan biaya honorarium, fasilitas, perjalanan dinas, pemeliharaan, barang dan jasa, serta bantuan sebagai acuan perencanaan anggaran (RKA-K/L TA 2027) dan pembaruan berjenjang atas SBM periode sebelumnya.',
+      active: true,
+      enactedDate: '2026-07-22',
+      effectiveDate: '2026-07-31',
+      status: 'BERLAKU',
+      sourceUrl: 'https://jdih.kemenkeu.go.id',
+      legalBasisNote: 'Berlaku mulai 31 Juli 2026 · Pedoman RKA-K/L TA 2027',
+    },
+    {
+      id: 'reg-pmk-32-2025',
+      code: 'PMK No. 32 Tahun 2025',
+      title: 'Standar Biaya Masukan Tahun Anggaran 2026',
+      issuer: 'Kementerian Keuangan RI',
+      year: 2025,
+      category: 'SBM Kemenkeu',
+      summary:
+        'Acuan batas tertinggi dan estimasi satuan biaya honorarium, pemeliharaan, serta kegiatan pendukung pelaksanaan anggaran Tahun Anggaran 2026 yang digunakan berdampingan dengan PMK No. 54 Tahun 2026 sesuai tahun anggaran pengadaan.',
+      active: true,
+      enactedDate: '2025-05-14',
+      effectiveDate: '2025-05-20',
+      status: 'BERLAKU',
+      sourceUrl: 'https://jdih.kemenkeu.go.id',
+      legalBasisNote: 'BNRI Tahun 2025 Nomor 347 · Acuan SBM TA 2026',
+    },
+    {
+      id: 'reg-inkindo-2026',
+      code: 'Pedoman Billing Rate INKINDO 2026',
+      title:
+        'Standar Minimal Tahun 2026 Remunerasi/Biaya Personil (Billing Rate) dan Biaya Langsung (Direct Cost)',
+      issuer: 'Dewan Pengurus Nasional INKINDO',
+      year: 2026,
+      category: 'Standar Industri',
+      summary:
+        'Rujukan tarif remunerasi minimal (SBOB/Orang-Bulan) tenaga ahli konsultansi TI berdasarkan kualifikasi pengalaman kerja (Junior, Middle, Senior, Lead/Principal) dan indeks standar remunerasi provinsi.',
+      active: true,
+      enactedDate: '2026-01-01',
+      effectiveDate: '2026-01-01',
+      status: 'BERLAKU',
+      sourceUrl: 'https://www.inkindo.org',
+      legalBasisNote: 'Rujukan remunerasi tenaga ahli jasa konsultansi TI TA 2026',
+    },
+    {
+      id: 'reg-uu-hpp-ppn',
+      code: 'UU No. 7 Tahun 2021 & PMK No. 131/2024',
+      title: 'Harmonisasi Peraturan Perpajakan (HPP) & Penyesuaian DPP PPN Efektif',
+      issuer: 'Direktorat Jenderal Pajak Kemenkeu RI',
+      year: 2025,
+      category: 'Perpajakan',
+      summary:
+        'Tarif PPN efektif 11% (melalui skema DPP Nilai Lain 11/12 dari 12% untuk barang/jasa non-mewah) atau opsi penyesuaian 12% sesuai ketentuan faktur pajak instansi pemerintah (WAPU).',
+      active: true,
+      enactedDate: '2024-12-31',
+      effectiveDate: '2025-01-01',
+      status: 'BERLAKU',
+      sourceUrl: 'https://jdih.kemenkeu.go.id',
+      legalBasisNote: 'Ketentuan PPN efektif instansi pemerintah aktif',
+    },
+    {
+      id: 'reg-perpres-12-2021',
+      code: 'Perpres No. 12 Tahun 2021',
+      title:
+        'Perubahan atas Perpres No. 16 Tahun 2018 tentang Pengadaan Barang/Jasa Pemerintah',
+      issuer: 'Pemerintah Republik Indonesia',
+      year: 2021,
+      category: 'Perpres',
+      summary:
+        'Regulasi terdahulu yang sebagian ketentuannya telah diubah dan diperbarui oleh Perpres Nomor 46 Tahun 2025 (LN 2025/67). Dipertahankan sebagai jejak historis audit regulasi.',
+      active: false,
+      enactedDate: '2021-02-02',
+      effectiveDate: '2021-02-02',
+      status: 'DIUBAH',
+      supersededBy: 'Perpres No. 46 Tahun 2025',
+      sourceUrl: 'https://peraturan.bpk.go.id',
+      legalBasisNote: 'Diubah dengan Perpres No. 46 Tahun 2025',
+    },
+    {
+      id: 'reg-lkpp-12-2021',
+      code: 'Perlem LKPP No. 12 Tahun 2021',
+      title: 'Pedoman Pelaksanaan Pengadaan Barang/Jasa Pemerintah Melalui Penyedia',
+      issuer: 'Lembaga Kebijakan Pengadaan Barang/Jasa Pemerintah (LKPP)',
+      year: 2021,
+      category: 'LKPP',
+      summary:
+        'Pedoman terdahulu yang telah dicabut dan dinyatakan tidak berlaku oleh Peraturan LKPP Nomor 3 Tahun 2026 (22 September 2026).',
+      active: false,
+      enactedDate: '2021-05-06',
+      effectiveDate: '2021-05-06',
+      status: 'DICABUT',
+      supersededBy: 'Peraturan LKPP No. 3 Tahun 2026',
+      sourceUrl: 'https://jdih.lkpp.go.id',
+      legalBasisNote: 'Dicabut oleh Peraturan LKPP No. 3 Tahun 2026',
+    },
+  ],
+  roleTariffs: [
+    {
+      id: 'role-pm',
+      code: 'TA-01',
+      roleName: 'Project Manager / Team Leader',
+      category: 'Management & Analysis',
+      rates: {
+        Junior: 18500000,
+        Middle: 24500000,
+        Senior: 31000000,
+        'Lead / Principal': 38500000,
+      },
+      standardReference: 'INKINDO S1/S2 Ahli Madya-Utama · PMP/PRINCE2',
+      description:
+        'Manajemen tata kelola proyek, koordinasi Satker TNI AU, pengendalian jadwal, risiko, dan kepatuhan KAK/Kontrak.',
+    },
+    {
+      id: 'role-sa',
+      code: 'TA-02',
+      roleName: 'System Analyst / Solution Architect',
+      category: 'Management & Analysis',
+      rates: {
+        Junior: 16000000,
+        Middle: 21500000,
+        Senior: 27500000,
+        'Lead / Principal': 34000000,
+      },
+      standardReference: 'INKINDO S1 TI · SKKNI System Analyst',
+      description:
+        'Perancangan arsitektur perangkat lunak, pemodelan proses bisnis, desain skema basis data, dan spesifikasi SRS/SDD.',
+    },
+    {
+      id: 'role-uiux',
+      code: 'TA-03',
+      roleName: 'UI/UX Designer (Tactical Interface)',
+      category: 'Management & Analysis',
+      rates: {
+        Junior: 13500000,
+        Middle: 17500000,
+        Senior: 22000000,
+        'Lead / Principal': 26500000,
+      },
+      standardReference: 'Standar Industri TI & SKKNI Desainer Antarmuka',
+      description:
+        'Desain antarmuka operasional, prototipe interaktif, sistem desain (design system), dan uji kegunaan operator.',
+    },
+    {
+      id: 'role-backend',
+      code: 'TA-04',
+      roleName: 'Backend Developer',
+      category: 'Engineering & Development',
+      rates: {
+        Junior: 15500000,
+        Middle: 20500000,
+        Senior: 26000000,
+        'Lead / Principal': 32000000,
+      },
+      standardReference: 'INKINDO & SKKNI Pemrograman Berbasis Layanan',
+      description:
+        'Pengembangan layanan mikro (microservices), REST/gRPC API, manajemen transaksi database, dan keamanan otentikasi.',
+    },
+    {
+      id: 'role-frontend',
+      code: 'TA-05',
+      roleName: 'Frontend Developer',
+      category: 'Engineering & Development',
+      rates: {
+        Junior: 14500000,
+        Middle: 19500000,
+        Senior: 24500000,
+        'Lead / Principal': 29500000,
+      },
+      standardReference: 'INKINDO & SKKNI Web Application Developer',
+      description:
+        'Implementasi dashboard aplikasi web responsif, visualisasi data taktis real-time, dan optimasi performa klien.',
+    },
+    {
+      id: 'role-mobile',
+      code: 'TA-06',
+      roleName: 'Mobile Developer (Android / iOS)',
+      category: 'Engineering & Development',
+      rates: {
+        Junior: 15000000,
+        Middle: 20000000,
+        Senior: 25000000,
+        'Lead / Principal': 30500000,
+      },
+      standardReference: 'INKINDO & SKKNI Mobile Computing',
+      description:
+        'Pengembangan aplikasi mobile lapangan terenkripsi, sinkronisasi data offline-first, dan telemetri perangkat.',
+    },
+    {
+      id: 'role-ai-data',
+      code: 'TA-07',
+      roleName: 'AI / Data Engineer',
+      category: 'Data, AI & Security',
+      rates: {
+        Junior: 17500000,
+        Middle: 23500000,
+        Senior: 30000000,
+        'Lead / Principal': 37500000,
+      },
+      standardReference: 'INKINDO Spesialis Data & Kecerdasan Artifisial',
+      description:
+        'Rekayasa pipeline data, analitik prediktif, pemrosesan sinyal/citra, dan integrasi model analitik cerdas.',
+    },
+    {
+      id: 'role-qa-sec',
+      code: 'TA-08',
+      roleName: 'QA & Security Tester (AppSec)',
+      category: 'Data, AI & Security',
+      rates: {
+        Junior: 14500000,
+        Middle: 19000000,
+        Senior: 24500000,
+        'Lead / Principal': 30000000,
+      },
+      standardReference: 'SKKNI Pengujian Perangkat Lunak & BSSN CSIRT',
+      description:
+        'Pengujian fungsional otomatis, uji beban (stress testing), analisis kerentanan (VA), dan kepatuhan standar keamanan.',
+    },
+    {
+      id: 'role-devops',
+      code: 'TA-09',
+      roleName: 'DevOps & Cloud Infrastructure Engineer',
+      category: 'Data, AI & Security',
+      rates: {
+        Junior: 16000000,
+        Middle: 21500000,
+        Senior: 27000000,
+        'Lead / Principal': 33000000,
+      },
+      standardReference: 'SKKNI Cloud Computing & DevSecOps',
+      description:
+        'Otomasi CI/CD pipeline, orkestrasi container (Kubernetes), hardening server on-premise/cloud, dan disaster recovery.',
+    },
+    {
+      id: 'role-tw',
+      code: 'TA-10',
+      roleName: 'Technical Writer & Trainer',
+      category: 'Quality & Documentation',
+      rates: {
+        Junior: 10500000,
+        Middle: 13500000,
+        Senior: 17000000,
+        'Lead / Principal': 21000000,
+      },
+      standardReference: 'SBM Kemenkeu & SKKNI Dokumentasi Sistem',
+      description:
+        'Penyusunan dokumen SRS, SDD, UAT Script, Buku Pedoman Operator (BPO), dan modul transfer pengetahuan.',
+    },
+  ],
+  nonPersonnelStandards: [
+    {
+      id: 'np-std-cloud',
+      category: 'Server / Cloud',
+      name: 'Dedicated Cloud / VPS Cluster Staging & Produksi (Tier Militer Terisolasi)',
+      unit: 'Bulan',
+      defaultUnitPrice: 8500000,
+      referenceNote: 'E-Katalog Cloud Pemerintah / PDN Standar Komputasi Terdedikasi',
+    },
+    {
+      id: 'np-std-lic',
+      category: 'Lisensi',
+      name: 'Lisensi Enterprise Database, Map Engine & Komponen Keamanan Kriptografi',
+      unit: 'Paket / Tahun',
+      defaultUnitPrice: 28000000,
+      referenceNote: 'Harga Pasar Resmi Distributor / E-Katalog Perangkat Lunak',
+    },
+    {
+      id: 'np-std-api',
+      category: 'Integrasi API',
+      name: 'Gateway Integrasi API Antar-Satker & Middleware Sinkronisasi Data',
+      unit: 'Paket',
+      defaultUnitPrice: 18500000,
+      referenceNote: 'Standar Integrasi Sistem Pemerintahan Berbasis Elektronik (SPBE)',
+    },
+    {
+      id: 'np-std-pentest',
+      category: 'Security Testing',
+      name: 'Penetration Testing Independen & Sertifikasi Kelaikan Siber (ITSec / BSSN)',
+      unit: 'Paket',
+      defaultUnitPrice: 35000000,
+      referenceNote: 'Standar Uji Keamanan Aplikasi Kritis Pertahanan',
+    },
+    {
+      id: 'np-std-doc',
+      category: 'Dokumentasi',
+      name: 'Cetak Dokumen KAK/SRS/SDD/BPO, Sosialisasi & Workshop Transfer Teknologi',
+      unit: 'Kegiatan',
+      defaultUnitPrice: 16500000,
+      referenceNote: 'SBM Kemenkeu TA 2026 — Paket Rapat & Dokumentasi Teknis',
+    },
+    {
+      id: 'np-std-sla',
+      category: 'SLA & Pemeliharaan',
+      name: 'Dukungan Garansi Pemeliharaan, Patch Keamanan & Helpdesk SLA 99.9% (12 Bulan)',
+      unit: 'Paket / Tahun',
+      defaultUnitPrice: 24000000,
+      referenceNote: 'Standar Layanan Purna Jual & Pemeliharaan Sistem',
+    },
+  ],
+};
+
+// Inline defensive Gemini model candidate config
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const DEFAULT_FALLBACK_MODELS = ['gemini-helium', 'gemini-4-hydrogen'];
+
+function cleanModelToken(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
+}
+
+function parseFallbackModels(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map(cleanModelToken).filter(Boolean);
+  }
+  if (typeof raw !== 'string') return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map(cleanModelToken).filter(Boolean);
+      }
+    } catch {
+      // Fall through to delimiter split
+    }
+  }
+
+  return trimmed
+    .split(/[,;\n\r]+/)
+    .map(cleanModelToken)
+    .filter(Boolean);
+}
+
+function getGeminiModelCandidates(): string[] {
+  try {
+    const envObj =
+      typeof process !== 'undefined' && process?.env ? process.env : ({} as NodeJS.ProcessEnv);
+    const primary = cleanModelToken(envObj.GEMINI_MODEL) || DEFAULT_GEMINI_MODEL;
+    const envFallbacks = parseFallbackModels(envObj.GEMINI_FALLBACK_MODELS);
+
+    const unique = Array.from(
+      new Set(
+        [primary, DEFAULT_GEMINI_MODEL, ...envFallbacks, ...DEFAULT_FALLBACK_MODELS]
+          .map(cleanModelToken)
+          .filter(Boolean)
+      )
+    );
+    return unique.length > 0 ? unique : [DEFAULT_GEMINI_MODEL, ...DEFAULT_FALLBACK_MODELS];
+  } catch {
+    return [DEFAULT_GEMINI_MODEL, ...DEFAULT_FALLBACK_MODELS];
+  }
+}
+
+function isModelNotFoundError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  const obj = err as {
+    status?: number | string;
+    statusCode?: number | string;
+    code?: number | string;
+  };
+  const status = obj?.status ?? obj?.statusCode ?? obj?.code;
+
+  return (
+    status === 404 ||
+    status === '404' ||
+    status === 'NOT_FOUND' ||
+    lower.includes('404') ||
+    lower.includes('not_found') ||
+    lower.includes('not found') ||
+    lower.includes('is not supported') ||
+    lower.includes('does not exist') ||
+    lower.includes('unknown model')
+  );
+}
 
 const ALLOWED_OFFICIAL_HOSTS = [
   'jdih.lkpp.go.id',
@@ -83,9 +608,17 @@ function safeCloneBaseConfig(): RegulationConfigPayload {
   const regulations = Array.isArray(DEFAULT_REGULATION_CONFIG?.regulations)
     ? DEFAULT_REGULATION_CONFIG.regulations.map((r) => ({ ...r }))
     : [];
+  const roleTariffs = Array.isArray(DEFAULT_REGULATION_CONFIG?.roleTariffs)
+    ? DEFAULT_REGULATION_CONFIG.roleTariffs.map((t) => ({ ...t, rates: { ...t.rates } }))
+    : [];
+  const nonPersonnelStandards = Array.isArray(DEFAULT_REGULATION_CONFIG?.nonPersonnelStandards)
+    ? DEFAULT_REGULATION_CONFIG.nonPersonnelStandards.map((s) => ({ ...s }))
+    : [];
   return {
     ...DEFAULT_REGULATION_CONFIG,
     regulations,
+    roleTariffs,
+    nonPersonnelStandards,
   };
 }
 
@@ -139,18 +672,34 @@ function detectStaleClientAlerts(
   const alerts: RegulationChangeAlert[] = [];
   const lowerCodes = clientActiveCodes.map((c) => c.toLowerCase());
 
-  const hasPerpres12 = lowerCodes.some((c) => c.includes('perpres') && c.includes('12') && c.includes('2021'));
-  const hasPerpres46 = lowerCodes.some((c) => c.includes('perpres') && c.includes('46') && c.includes('2025'));
-  const hasLkpp12 = lowerCodes.some((c) => c.includes('lkpp') && c.includes('12') && c.includes('2021'));
-  const hasLkpp3 = lowerCodes.some((c) => c.includes('lkpp') && c.includes('3') && c.includes('2026'));
-  const hasPmk39 = lowerCodes.some((c) => c.includes('pmk') && c.includes('39') && c.includes('2025'));
-  const hasPmk54 = lowerCodes.some((c) => c.includes('pmk') && c.includes('54') && c.includes('2026'));
+  const hasPerpres12 = lowerCodes.some(
+    (c) => c.includes('perpres') && c.includes('12') && c.includes('2021')
+  );
+  const hasPerpres46 = lowerCodes.some(
+    (c) => c.includes('perpres') && c.includes('46') && c.includes('2025')
+  );
+  const hasLkpp12 = lowerCodes.some(
+    (c) => c.includes('lkpp') && c.includes('12') && c.includes('2021')
+  );
+  const hasLkpp3 = lowerCodes.some(
+    (c) => c.includes('lkpp') && c.includes('3') && c.includes('2026')
+  );
+  const hasPmk39 = lowerCodes.some(
+    (c) => c.includes('pmk') && c.includes('39') && c.includes('2025')
+  );
+  const hasPmk54 = lowerCodes.some(
+    (c) => c.includes('pmk') && c.includes('54') && c.includes('2026')
+  );
 
-  const findLatest = (id: string) => latestConfig.regulations.find((r) => r.id === id);
+  const regs = Array.isArray(latestConfig?.regulations) ? latestConfig.regulations : [];
+  const findLatest = (id: string) => regs.find((r) => r?.id === id);
 
   if (
     (hasPerpres12 && !hasPerpres46) ||
-    (clientVersion && clientVersion !== latestConfig.version && !hasPerpres46 && clientActiveCodes.length > 0)
+    (clientVersion &&
+      clientVersion !== latestConfig.version &&
+      !hasPerpres46 &&
+      clientActiveCodes.length > 0)
   ) {
     const reg = findLatest('reg-perpres-46-2025');
     if (reg) {
@@ -162,7 +711,8 @@ function detectStaleClientAlerts(
         status: 'BERLAKU',
         enactedDate: reg.enactedDate || '2025-04-30',
         effectiveDate: reg.effectiveDate || '2025-04-30',
-        summary: 'Perpres No. 46 Tahun 2025 (LN 2025/67) memperbarui ketentuan pengadaan barang/jasa pemerintah dari Perpres No. 12 Tahun 2021.',
+        summary:
+          'Perpres No. 46 Tahun 2025 (LN 2025/67) memperbarui ketentuan pengadaan barang/jasa pemerintah dari Perpres No. 12 Tahun 2021.',
         sourceUrl: reg.sourceUrl || 'https://peraturan.bpk.go.id',
       });
     }
@@ -179,7 +729,8 @@ function detectStaleClientAlerts(
         status: 'BERLAKU',
         enactedDate: reg.enactedDate || '2026-09-22',
         effectiveDate: reg.effectiveDate || '2026-09-22',
-        summary: 'Peraturan LKPP No. 3 Tahun 2026 (BNRI 2026/663) mencabut dan menggantikan Peraturan LKPP No. 12 Tahun 2021.',
+        summary:
+          'Peraturan LKPP No. 3 Tahun 2026 (BNRI 2026/663) mencabut dan menggantikan Peraturan LKPP No. 12 Tahun 2021.',
         sourceUrl: reg.sourceUrl || 'https://jdih.lkpp.go.id',
       });
     }
@@ -196,7 +747,8 @@ function detectStaleClientAlerts(
         status: 'BERLAKU',
         enactedDate: reg.enactedDate || '2026-07-22',
         effectiveDate: reg.effectiveDate || '2026-07-31',
-        summary: 'Acuan Standar Biaya Masukan terbaru terdiri atas PMK No. 32 Tahun 2025 (TA 2026) dan PMK No. 54 Tahun 2026 (berlaku 31 Juli 2026).',
+        summary:
+          'Acuan Standar Biaya Masukan terbaru terdiri atas PMK No. 32 Tahun 2025 (TA 2026) dan PMK No. 54 Tahun 2026 (berlaku 31 Juli 2026).',
         sourceUrl: reg.sourceUrl || 'https://jdih.kemenkeu.go.id',
       });
     }
@@ -306,7 +858,7 @@ function setJsonHeaders(res: Response): void {
 }
 
 export default async function handler(req: Request, res: Response) {
-  let primaryModel = 'gemini-3.5-flash-lite';
+  let primaryModel = DEFAULT_GEMINI_MODEL;
   let attemptedModelsForFatal: string[] = [];
 
   try {
@@ -399,17 +951,28 @@ export default async function handler(req: Request, res: Response) {
         let succeededInteraction: GroundedInteractionResult | null = null;
         let hitTimeout = false;
 
-        let ai: GoogleGenAI | null = null;
+        // Dynamically load @google/genai inside try/catch so missing module never crashes cold start
+        let ai: {
+          interactions: {
+            create: (params: Record<string, unknown>) => Promise<unknown>;
+          };
+        } | null = null;
         try {
-          ai = new GoogleGenAI({
-            apiKey: trimmedApiKey,
-            httpOptions: {
-              timeout: PER_ATTEMPT_TIMEOUT_MS,
-              headers: {
-                'User-Agent': 'aistudio-build',
+          const genaiMod = await import('@google/genai');
+          const GoogleGenAICtor = genaiMod?.GoogleGenAI;
+          if (typeof GoogleGenAICtor === 'function') {
+            ai = new GoogleGenAICtor({
+              apiKey: trimmedApiKey,
+              httpOptions: {
+                timeout: PER_ATTEMPT_TIMEOUT_MS,
+                headers: {
+                  'User-Agent': 'aistudio-build',
+                },
               },
-            },
-          });
+            }) as unknown as typeof ai;
+          } else {
+            lastError = new Error('SDK GoogleGenAI tidak tersedia.');
+          }
         } catch (initErr) {
           lastError = initErr;
           ai = null;
@@ -506,7 +1069,6 @@ Balas HANYA JSON padat tanpa narasi:
                   hitTimeout = true;
                   break;
                 }
-                // Single attempt timed out, try next candidate only if budget remains
                 hitTimeout = true;
                 continue;
               }
@@ -561,7 +1123,6 @@ Balas HANYA JSON padat tanpa narasi:
                 : textChunks.join('\n')) || '';
             const parsed = extractJsonBlock(rawOutputText);
 
-            // Empty or unparseable Gemini/grounding output => honest degraded mode without throwing
             if (groundedSources.length === 0 && !parsed) {
               activeBundle = {
                 timestamp: now,
@@ -834,7 +1395,8 @@ Balas HANYA JSON padat tanpa narasi:
     }));
 
     const errorMessage = !activeBundle.liveVerified
-      ? activeBundle.warningMessage || `Verifikasi live tidak tersedia (${activeBundle.reasonCode}).`
+      ? activeBundle.warningMessage ||
+        `Verifikasi live tidak tersedia (${activeBundle.reasonCode}).`
       : undefined;
 
     return res.status(200).json({

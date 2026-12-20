@@ -5,7 +5,7 @@ import {
   HIGH_COMPLEXITY_MODULE_OPTIONS,
   LAYERED_SECURITY_STANDARD_OPTIONS,
   SPECIAL_INTEGRATION_OPTIONS,
-} from '../src/data/defaultRegulations';
+} from './_data/defaultRegulations.js';
 import { DraftEstimatePayload, RegulationConfigPayload } from '../src/types/aura';
 import {
   analyzeStrategicDomainContext,
