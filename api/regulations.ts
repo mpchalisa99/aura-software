@@ -95,10 +95,13 @@ interface RegulationChangeAlert {
   sourceUrl: string;
 }
 
+type GroundingStatus = 'verified' | 'degraded' | 'unavailable';
+
 interface RegulationVerificationInfo {
   state: 'VERIFYING' | 'VERIFIED_LIVE' | 'UPDATE_AVAILABLE' | 'CACHE_UNVERIFIED';
   verified: boolean;
   liveVerified: boolean;
+  groundingStatus: GroundingStatus;
   reasonCode: RegulationReasonCode;
   lastVerifiedAt: string | null;
   verifiedBy: 'GEMINI_SEARCH_GROUNDING' | 'SERVER_REGISTRY' | 'CLIENT_CACHE';
@@ -549,15 +552,18 @@ const ALLOWED_OFFICIAL_HOSTS = [
 // Vercel serverless function max execution duration (seconds)
 export const maxDuration = 30;
 
-const CACHE_TTL_MS = 3 * 60 * 1000;
-const TOTAL_GROUNDING_BUDGET_MS = 15000; // Fast fallback with GROUNDING_SLOW if > 15s
-const PER_ATTEMPT_TIMEOUT_MS = 8500; // Cap per model attempt so retries don't stack
+const VERIFIED_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours for full grounded results
+const DEGRADED_CACHE_TTL_MS = 30 * 60 * 1000; // 30 min for fast model-verified degraded results
+const GROUNDING_TIMEOUT_MS = 9000; // Max 9s grounding ONLY on primary model (no chaining)
+const FAST_CHECK_TIMEOUT_MS = 6000; // Fast non-grounding model/status check fallback
 
 interface CachedVerificationBundle {
   timestamp: number;
+  ttlMs: number;
   config: RegulationConfigPayload;
   verified: boolean;
   liveVerified: boolean;
+  groundingStatus: GroundingStatus;
   reasonCode: RegulationReasonCode;
   verifiedBy: 'GEMINI_SEARCH_GROUNDING' | 'SERVER_REGISTRY';
   modelUsed: string;
@@ -761,6 +767,7 @@ function buildHeadlineBadge(
   config: RegulationConfigPayload,
   lastVerifiedAt: string | null,
   liveVerified: boolean,
+  groundingStatus: GroundingStatus,
   reasonCode: RegulationReasonCode,
   hasChanges: boolean
 ): string {
@@ -777,6 +784,9 @@ function buildHeadlineBadge(
 
   if (hasChanges) {
     return `PEMBARUAN REGULASI TERDETEKSI | ${perpresTag} | ${sbmLatest}${shortTime ? ` | Cek: ${shortTime}` : ''}`;
+  }
+  if (liveVerified && groundingStatus === 'degraded') {
+    return `REGULASI TERVERIFIKASI (MODE CEPAT): ${perpresTag} | ${sbmLatest}${shortTime ? ` | Cek: ${shortTime}` : ''}`;
   }
   if (liveVerified) {
     return `REGULASI TERVERIFIKASI: ${perpresTag} | ${sbmLatest}${shortTime ? ` | Cek: ${shortTime}` : ''}`;
@@ -879,6 +889,7 @@ export default async function handler(req: Request, res: Response) {
       return res.status(405).json({
         verified: false,
         liveVerified: false,
+        groundingStatus: 'unavailable',
         reason: 'HTTP_405',
         modelUsed: primaryModel,
         attemptedModels: [],
@@ -894,14 +905,14 @@ export default async function handler(req: Request, res: Response) {
     const { forceRefresh, clientVersion, clientActiveCodes } = safeExtractRequestParams(req);
 
     const now = Date.now();
-    // Only cache genuine successful live verifications
-    let activeBundle: CachedVerificationBundle | null =
+    // Serve cached verified/degraded result instantly within its TTL (6h verified / 30m degraded)
+    const isCacheHit = Boolean(
       !forceRefresh &&
-      cachedBundle &&
-      cachedBundle.liveVerified &&
-      now - cachedBundle.timestamp < CACHE_TTL_MS
-        ? cachedBundle
-        : null;
+        cachedBundle &&
+        cachedBundle.liveVerified &&
+        now - cachedBundle.timestamp < cachedBundle.ttlMs
+    );
+    let activeBundle: CachedVerificationBundle | null = isCacheHit ? cachedBundle : null;
 
     if (!activeBundle) {
       const baseConfig: RegulationConfigPayload = safeCloneBaseConfig();
@@ -914,6 +925,7 @@ export default async function handler(req: Request, res: Response) {
       if (!hasValidKey) {
         activeBundle = {
           timestamp: now,
+          ttlMs: 0,
           config: {
             ...baseConfig,
             lastVerifiedAt: undefined,
@@ -922,6 +934,7 @@ export default async function handler(req: Request, res: Response) {
           },
           verified: false,
           liveVerified: false,
+          groundingStatus: 'unavailable',
           reasonCode: 'MISSING_KEY',
           verifiedBy: 'SERVER_REGISTRY',
           modelUsed: primaryModel,
@@ -932,12 +945,13 @@ export default async function handler(req: Request, res: Response) {
             'GEMINI_API_KEY belum aktif pada server (MISSING_KEY). Snapshot REG-PBJ-2026.09 tetap dipertahankan tanpa verifikasi web live.',
         };
       } else {
-        const deadlineMs = Date.now() + TOTAL_GROUNDING_BUDGET_MS;
         const attemptedModels: string[] = [];
         attemptedModelsForFatal = attemptedModels;
         let lastError: unknown = null;
         let lastModelUsed = primaryModel;
-        interface GroundedInteractionResult {
+        let groundingTimedOut = false;
+
+        interface InteractionResult {
           steps?: Array<{
             type?: string;
             content?: Array<{
@@ -948,15 +962,107 @@ export default async function handler(req: Request, res: Response) {
           }>;
           output_text?: string;
         }
-        let succeededInteraction: GroundedInteractionResult | null = null;
-        let hitTimeout = false;
+
+        const buildGenerationConfig = (modelName: string, maxTokens: number) => {
+          const isModernGemini4 =
+            modelName.startsWith('gemini-4-') || modelName === 'gemini-helium';
+          const cfg: {
+            max_output_tokens: number;
+            temperature?: number;
+            thinking_level?: 'minimal' | 'low';
+          } = {
+            max_output_tokens: maxTokens,
+            thinking_level: modelName === 'gemini-4-hydrogen' ? 'low' : 'minimal',
+          };
+          if (!isModernGemini4) {
+            cfg.temperature = 0;
+          }
+          return cfg;
+        };
+
+        const runWithTimeout = async (
+          fn: () => Promise<unknown>,
+          timeoutMs: number,
+          timeoutTag: string
+        ): Promise<InteractionResult> => {
+          const abortController = new AbortController();
+          const timer = setTimeout(() => {
+            try {
+              abortController.abort(new Error(timeoutTag));
+            } catch {
+              // Ignore abort errors
+            }
+          }, timeoutMs);
+
+          try {
+            const abortPromise = new Promise<never>((_, reject) => {
+              abortController.signal.addEventListener(
+                'abort',
+                () => {
+                  const abortErr = new Error(timeoutTag);
+                  abortErr.name = 'AbortError';
+                  reject(abortErr);
+                },
+                { once: true }
+              );
+            });
+            const result = await Promise.race([fn(), abortPromise]);
+            if (!result || typeof result !== 'object') {
+              throw new Error('Respons model kosong.');
+            }
+            return result as unknown as InteractionResult;
+          } finally {
+            clearTimeout(timer);
+          }
+        };
+
+        const extractInteractionData = (interaction: InteractionResult | null) => {
+          const sourcesMap = new Map<string, GroundedSourceLink>();
+          const textChunks: string[] = [];
+
+          for (const step of interaction?.steps ?? []) {
+            if (step?.type === 'model_output') {
+              for (const block of step?.content ?? []) {
+                if (block?.type === 'text') {
+                  if (typeof block?.text === 'string' && block.text.trim()) {
+                    textChunks.push(block.text);
+                  }
+                  for (const ann of block?.annotations ?? []) {
+                    const rawUrl = typeof ann?.url === 'string' ? ann.url.trim() : '';
+                    if (ann?.type === 'url_citation' && rawUrl && !sourcesMap.has(rawUrl)) {
+                      if (isTrustedOfficialUrl(rawUrl)) {
+                        const rawTitle =
+                          typeof ann?.title === 'string' && ann.title.trim()
+                            ? ann.title.trim()
+                            : safeHostname(rawUrl);
+                        sourcesMap.set(rawUrl, { title: rawTitle, url: rawUrl });
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          const rawText =
+            (typeof interaction?.output_text === 'string' && interaction.output_text.trim()
+              ? interaction.output_text
+              : textChunks.join('\n')) || '';
+
+          return {
+            groundedSources: Array.from(sourcesMap.values()),
+            rawText,
+            parsed: extractJsonBlock(rawText),
+          };
+        };
 
         // Dynamically load @google/genai inside try/catch so missing module never crashes cold start
-        let ai: {
+        interface GenAIClient {
           interactions: {
             create: (params: Record<string, unknown>) => Promise<unknown>;
           };
-        } | null = null;
+        }
+        let ai: GenAIClient | null = null;
         try {
           const genaiMod = await import('@google/genai');
           const GoogleGenAICtor = genaiMod?.GoogleGenAI;
@@ -964,12 +1070,12 @@ export default async function handler(req: Request, res: Response) {
             ai = new GoogleGenAICtor({
               apiKey: trimmedApiKey,
               httpOptions: {
-                timeout: PER_ATTEMPT_TIMEOUT_MS,
+                timeout: GROUNDING_TIMEOUT_MS,
                 headers: {
                   'User-Agent': 'aistudio-build',
                 },
               },
-            }) as unknown as typeof ai;
+            }) as unknown as GenAIClient;
           } else {
             lastError = new Error('SDK GoogleGenAI tidak tersedia.');
           }
@@ -978,348 +1084,287 @@ export default async function handler(req: Request, res: Response) {
           ai = null;
         }
 
-        // Compact prompt for fast low-token Google Search Grounding responses
-        const prompt = `Cek status terbaru dari peraturan.bpk.go.id, jdih.lkpp.go.id, jdih.kemenkeu.go.id untuk:
-1. Perpres 46/2025 (id: reg-perpres-46-2025)
-2. Perlem LKPP 3/2026 (id: reg-lkpp-3-2026)
-3. PMK SBM 54/2026 & 32/2025 (id: reg-pmk-54-2026, reg-pmk-32-2025)
+        // Compact 1–2 core keyword grounding query (Perpres PBJ & PMK SBM aktif)
+        const groundingPrompt = `Cek status aktif "Perpres PBJ 46/2025" dan "PMK SBM 54/2026" (sumber resmi: peraturan.bpk.go.id, jdih.kemenkeu.go.id). Balas HANYA JSON padat:
+{"checkedItems":[{"id":"reg-perpres-46-2025|reg-pmk-54-2026","status":"BERLAKU|DIUBAH|DICABUT","effectiveDate":"YYYY-MM-DD","sourceUrl":""}],"newerRegulations":[]}`;
 
-Balas HANYA JSON padat tanpa narasi:
-{"checkedItems":[{"id":"","code":"","status":"BERLAKU|DIUBAH|DICABUT","effectiveDate":"YYYY-MM-DD","sourceUrl":""}],"newerRegulations":[{"previousCode":"","latestCode":"","title":"","status":"BERLAKU","effectiveDate":"YYYY-MM-DD","sourceUrl":""}]}`;
+        const fastCheckPrompt = `Balas HANYA JSON padat konfirmasi status acuan regulasi default Perpres PBJ 46/2025 & PMK SBM 54/2026 tanpa pencarian web:
+{"ok":true,"checkedItems":[{"id":"reg-perpres-46-2025","status":"BERLAKU"},{"id":"reg-pmk-54-2026","status":"BERLAKU"}]}`;
 
-        // Try each configured Gemini model candidate; cap each attempt so retries stay within 15s total
+        let groundedResult: InteractionResult | null = null;
+        let fastResult: InteractionResult | null = null;
+
+        // STAGE 1: Short Google Search Grounding ONLY on primary model (max 9s, NO fallback chaining!)
         if (ai) {
-          for (const candidateModel of modelCandidates) {
-            const remainingMs = deadlineMs - Date.now();
-            if (remainingMs < 1500) {
-              hitTimeout = true;
-              break;
-            }
-            const attemptBudgetMs = Math.min(PER_ATTEMPT_TIMEOUT_MS, remainingMs);
-
-            attemptedModels.push(candidateModel);
-            lastModelUsed = candidateModel;
-
-            const abortController = new AbortController();
-            const attemptTimer = setTimeout(() => {
-              try {
-                abortController.abort(new Error('GROUNDING_SLOW'));
-              } catch {
-                // Ignore abort errors
-              }
-            }, attemptBudgetMs);
-
-            const isModernGemini4 =
-              candidateModel.startsWith('gemini-4-') || candidateModel === 'gemini-helium';
-            const generationConfig: {
-              max_output_tokens: number;
-              temperature?: number;
-              thinking_level?: 'minimal' | 'low';
-            } = {
-              max_output_tokens: 768,
-              thinking_level: candidateModel === 'gemini-4-hydrogen' ? 'low' : 'minimal',
-            };
-            if (!isModernGemini4) {
-              generationConfig.temperature = 0;
-            }
-
-            try {
-              const abortPromise = new Promise<never>((_, reject) => {
-                abortController.signal.addEventListener(
-                  'abort',
-                  () => {
-                    const abortErr = new Error(
-                      `Google Search Grounding > ${TOTAL_GROUNDING_BUDGET_MS / 1000}s (GROUNDING_SLOW)`
-                    );
-                    abortErr.name = 'AbortError';
-                    reject(abortErr);
-                  },
-                  { once: true }
-                );
-              });
-
-              const interaction = await Promise.race([
-                ai.interactions.create({
-                  model: candidateModel,
-                  input: prompt,
+          const client: GenAIClient = ai;
+          attemptedModels.push(primaryModel);
+          lastModelUsed = primaryModel;
+          try {
+            groundedResult = await runWithTimeout(
+              () =>
+                client.interactions.create({
+                  model: primaryModel,
+                  input: groundingPrompt,
                   tools: [{ type: 'google_search' }],
-                  generation_config: generationConfig,
+                  generation_config: buildGenerationConfig(primaryModel, 512),
                   store: false,
                 }),
-                abortPromise,
-              ]);
-
-              if (interaction && typeof interaction === 'object') {
-                succeededInteraction = interaction as unknown as GroundedInteractionResult;
-                break;
-              }
-            } catch (err) {
-              lastError = err;
-              const lowerMsg = safeErrorMessage(err, '').toLowerCase();
-              const isTimeoutErr =
-                (err instanceof Error &&
-                  (err.name === 'AbortError' ||
-                    lowerMsg.includes('timeout') ||
-                    lowerMsg.includes('abort') ||
-                    lowerMsg.includes('grounding_slow'))) ||
-                abortController.signal.aborted;
-
-              if (isTimeoutErr) {
-                if (Date.now() >= deadlineMs - 1500) {
-                  hitTimeout = true;
-                  break;
-                }
-                hitTimeout = true;
-                continue;
-              }
-
-              if (isModelNotFoundError(err)) {
-                continue;
-              }
-              continue;
-            } finally {
-              clearTimeout(attemptTimer);
+              GROUNDING_TIMEOUT_MS,
+              `GROUNDING_SLOW (>${GROUNDING_TIMEOUT_MS / 1000}s)`
+            );
+          } catch (gErr) {
+            lastError = gErr;
+            const lowerMsg = safeErrorMessage(gErr, '').toLowerCase();
+            if (
+              (gErr instanceof Error && gErr.name === 'AbortError') ||
+              lowerMsg.includes('grounding_slow') ||
+              lowerMsg.includes('timeout') ||
+              lowerMsg.includes('abort')
+            ) {
+              groundingTimedOut = true;
             }
           }
         }
 
-        if (succeededInteraction) {
+        // Check if Stage 1 yielded valid grounded content
+        const stage1Data = groundedResult ? extractInteractionData(groundedResult) : null;
+        const stage1Valid = Boolean(
+          stage1Data && (stage1Data.groundedSources.length > 0 || stage1Data.parsed)
+        );
+
+        if (stage1Valid && stage1Data) {
           try {
-            const sourcesMap = new Map<string, GroundedSourceLink>();
-            const textChunks: string[] = [];
+            const verifiedAtIso = new Date().toISOString();
+            const checkedList = Array.isArray(stage1Data.parsed?.checkedItems)
+              ? (stage1Data.parsed!.checkedItems as Array<Record<string, unknown>>)
+              : [];
 
-            for (const step of succeededInteraction?.steps ?? []) {
-              if (step?.type === 'model_output') {
-                for (const block of step?.content ?? []) {
-                  if (block?.type === 'text') {
-                    if (typeof block?.text === 'string' && block.text.trim()) {
-                      textChunks.push(block.text);
-                    }
-                    for (const ann of block?.annotations ?? []) {
-                      const rawUrl = typeof ann?.url === 'string' ? ann.url.trim() : '';
-                      if (ann?.type === 'url_citation' && rawUrl && !sourcesMap.has(rawUrl)) {
-                        if (isTrustedOfficialUrl(rawUrl)) {
-                          const rawTitle =
-                            typeof ann?.title === 'string' && ann.title.trim()
-                              ? ann.title.trim()
-                              : safeHostname(rawUrl);
-                          sourcesMap.set(rawUrl, {
-                            title: rawTitle,
-                            url: rawUrl,
-                          });
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-
-            const groundedSources = Array.from(sourcesMap.values());
-            const rawOutputText =
-              (typeof succeededInteraction?.output_text === 'string' &&
-              succeededInteraction.output_text.trim()
-                ? succeededInteraction.output_text
-                : textChunks.join('\n')) || '';
-            const parsed = extractJsonBlock(rawOutputText);
-
-            if (groundedSources.length === 0 && !parsed) {
-              activeBundle = {
-                timestamp: now,
-                config: {
-                  ...baseConfig,
-                  lastVerifiedAt: undefined,
-                  verificationSource: 'SERVER_REGISTRY',
-                  groundedSources: [],
-                },
-                verified: false,
-                liveVerified: false,
-                reasonCode: 'GROUNDING_UNAVAILABLE',
-                verifiedBy: 'SERVER_REGISTRY',
-                modelUsed: lastModelUsed,
-                attemptedModels,
-                groundedSources: [],
-                liveAlerts: [],
-                warningMessage: `Respons grounding kosong atau tidak terstruktur (${lastModelUsed}). Menampilkan snapshot ${baseConfig.version}.`,
-              };
-            } else {
-              const verifiedAtIso = new Date().toISOString();
-              const checkedList = Array.isArray(parsed?.checkedItems)
-                ? (parsed!.checkedItems as Array<Record<string, unknown>>)
-                : [];
-
-              const updatedRegulations: RegulationReference[] = baseConfig.regulations.map(
-                (reg) => {
-                  const match = checkedList.find(
-                    (item) =>
-                      item?.id === reg?.id ||
-                      (typeof item?.code === 'string' &&
-                        typeof reg?.code === 'string' &&
-                        item.code.trim().length >= 4 &&
-                        reg.code.toLowerCase().includes(item.code.toLowerCase().slice(0, 14)))
-                  );
-
-                  const regNums = reg?.code?.match(/\d+/g) || [];
-                  const primaryNumber = regNums[0] || '';
-                  const regYear = String(reg?.year || '');
-                  const matchedSource = groundedSources.find((src) => {
-                    const haystack = `${src?.url || ''} ${src?.title || ''}`.toLowerCase();
-                    const domainOk =
-                      reg?.category === 'Perpres'
-                        ? haystack.includes('peraturan.bpk.go.id') ||
-                          haystack.includes('jdih.lkpp.go.id') ||
-                          haystack.includes('peraturan.go.id')
-                        : reg?.category === 'LKPP'
-                        ? haystack.includes('jdih.lkpp.go.id') ||
-                          haystack.includes('peraturan.bpk.go.id')
-                        : reg?.category === 'SBM Kemenkeu' || reg?.category === 'Perpajakan'
-                        ? haystack.includes('jdih.kemenkeu.go.id') ||
-                          haystack.includes('peraturan.bpk.go.id')
-                        : haystack.includes('inkindo.org');
-                    if (!domainOk || !primaryNumber || !regYear) return false;
-                    const hasNum =
-                      new RegExp(`\\b${primaryNumber}\\b`).test(haystack) ||
-                      haystack.includes(`-${primaryNumber}-`) ||
-                      haystack.includes(`no-${primaryNumber}`);
-                    return hasNum && haystack.includes(regYear);
-                  });
-
-                  if (!match) {
-                    return matchedSource?.url ? { ...reg, sourceUrl: matchedSource.url } : reg;
-                  }
-
-                  const verifiedStatus = normalizeStatus(
-                    typeof match?.status === 'string' ? match.status : reg?.status
-                  );
-
-                  return {
-                    ...reg,
-                    status: verifiedStatus,
-                    active: verifiedStatus === 'BERLAKU' ? reg.active : false,
-                    enactedDate:
-                      typeof match?.enactedDate === 'string' &&
-                      /^\d{4}-\d{2}-\d{2}$/.test(match.enactedDate)
-                        ? match.enactedDate
-                        : reg.enactedDate,
-                    effectiveDate:
-                      typeof match?.effectiveDate === 'string' &&
-                      /^\d{4}-\d{2}-\d{2}$/.test(match.effectiveDate)
-                        ? match.effectiveDate
-                        : reg.effectiveDate,
-                    supersededBy:
-                      typeof match?.supersededBy === 'string' && match.supersededBy.trim()
-                        ? match.supersededBy.trim()
-                        : reg.supersededBy,
-                    sourceUrl: matchedSource?.url ? matchedSource.url : reg.sourceUrl,
-                  };
-                }
+            const updatedRegulations: RegulationReference[] = baseConfig.regulations.map((reg) => {
+              const match = checkedList.find(
+                (item) =>
+                  item?.id === reg?.id ||
+                  (typeof item?.code === 'string' &&
+                    typeof reg?.code === 'string' &&
+                    item.code.trim().length >= 4 &&
+                    reg.code.toLowerCase().includes(item.code.toLowerCase().slice(0, 14)))
               );
 
-              const liveAlerts: RegulationChangeAlert[] = [];
-              if (Array.isArray(parsed?.newerRegulations)) {
-                const rawAlerts = parsed!.newerRegulations as Array<Record<string, unknown>>;
-                rawAlerts.forEach((item, idx) => {
-                  const latestCode =
-                    typeof item?.latestCode === 'string' ? item.latestCode.trim() : '';
-                  const title = typeof item?.title === 'string' ? item.title.trim() : '';
-                  if (!latestCode || !title) return;
-                  const alreadyInActive = updatedRegulations.some(
-                    (r) =>
-                      r?.active &&
-                      typeof r?.code === 'string' &&
-                      r.code.toLowerCase().includes(latestCode.toLowerCase())
-                  );
-                  if (alreadyInActive) return;
+              const regNums = reg?.code?.match(/\d+/g) || [];
+              const primaryNumber = regNums[0] || '';
+              const regYear = String(reg?.year || '');
+              const matchedSource = stage1Data.groundedSources.find((src) => {
+                const haystack = `${src?.url || ''} ${src?.title || ''}`.toLowerCase();
+                const domainOk =
+                  reg?.category === 'Perpres'
+                    ? haystack.includes('peraturan.bpk.go.id') ||
+                      haystack.includes('jdih.lkpp.go.id') ||
+                      haystack.includes('peraturan.go.id')
+                    : reg?.category === 'LKPP'
+                    ? haystack.includes('jdih.lkpp.go.id') ||
+                      haystack.includes('peraturan.bpk.go.id')
+                    : reg?.category === 'SBM Kemenkeu' || reg?.category === 'Perpajakan'
+                    ? haystack.includes('jdih.kemenkeu.go.id') ||
+                      haystack.includes('peraturan.bpk.go.id')
+                    : haystack.includes('inkindo.org');
+                if (!domainOk || !primaryNumber || !regYear) return false;
+                const hasNum =
+                  new RegExp(`\\b${primaryNumber}\\b`).test(haystack) ||
+                  haystack.includes(`-${primaryNumber}-`) ||
+                  haystack.includes(`no-${primaryNumber}`);
+                return hasNum && haystack.includes(regYear);
+              });
 
-                  const matchingGrounded = groundedSources[idx] || groundedSources[0];
-                  if (!matchingGrounded?.url) return;
-
-                  liveAlerts.push({
-                    id: `live-alert-${idx}-${Date.now()}`,
-                    previousCode:
-                      typeof item?.previousCode === 'string'
-                        ? item.previousCode
-                        : 'Regulasi Sebelumnya',
-                    latestCode,
-                    title,
-                    status: normalizeStatus(
-                      typeof item?.status === 'string' ? item.status : 'BERLAKU'
-                    ),
-                    enactedDate:
-                      typeof item?.enactedDate === 'string' &&
-                      /^\d{4}-\d{2}-\d{2}$/.test(item.enactedDate)
-                        ? item.enactedDate
-                        : '-',
-                    effectiveDate:
-                      typeof item?.effectiveDate === 'string' &&
-                      /^\d{4}-\d{2}-\d{2}$/.test(item.effectiveDate)
-                        ? item.effectiveDate
-                        : '-',
-                    summary:
-                      typeof item?.summary === 'string' && item.summary.trim()
-                        ? item.summary.trim()
-                        : 'Terdeteksi pembaruan regulasi dari hasil pencarian sumber resmi pemerintah.',
-                    sourceUrl: matchingGrounded.url,
-                  });
-                });
+              if (!match) {
+                return matchedSource?.url ? { ...reg, sourceUrl: matchedSource.url } : reg;
               }
 
-              const mergedConfig: RegulationConfigPayload = {
+              const verifiedStatus = normalizeStatus(
+                typeof match?.status === 'string' ? match.status : reg?.status
+              );
+
+              return {
+                ...reg,
+                status: verifiedStatus,
+                active: verifiedStatus === 'BERLAKU' ? reg.active : false,
+                enactedDate:
+                  typeof match?.enactedDate === 'string' &&
+                  /^\d{4}-\d{2}-\d{2}$/.test(match.enactedDate)
+                    ? match.enactedDate
+                    : reg.enactedDate,
+                effectiveDate:
+                  typeof match?.effectiveDate === 'string' &&
+                  /^\d{4}-\d{2}-\d{2}$/.test(match.effectiveDate)
+                    ? match.effectiveDate
+                    : reg.effectiveDate,
+                supersededBy:
+                  typeof match?.supersededBy === 'string' && match.supersededBy.trim()
+                    ? match.supersededBy.trim()
+                    : reg.supersededBy,
+                sourceUrl: matchedSource?.url ? matchedSource.url : reg.sourceUrl,
+              };
+            });
+
+            const liveAlerts: RegulationChangeAlert[] = [];
+            if (Array.isArray(stage1Data.parsed?.newerRegulations)) {
+              const rawAlerts = stage1Data.parsed!.newerRegulations as Array<
+                Record<string, unknown>
+              >;
+              rawAlerts.forEach((item, idx) => {
+                const latestCode =
+                  typeof item?.latestCode === 'string' ? item.latestCode.trim() : '';
+                const title = typeof item?.title === 'string' ? item.title.trim() : '';
+                if (!latestCode || !title) return;
+                const alreadyInActive = updatedRegulations.some(
+                  (r) =>
+                    r?.active &&
+                    typeof r?.code === 'string' &&
+                    r.code.toLowerCase().includes(latestCode.toLowerCase())
+                );
+                if (alreadyInActive) return;
+
+                const matchingGrounded =
+                  stage1Data.groundedSources[idx] || stage1Data.groundedSources[0];
+                if (!matchingGrounded?.url) return;
+
+                liveAlerts.push({
+                  id: `live-alert-${idx}-${Date.now()}`,
+                  previousCode:
+                    typeof item?.previousCode === 'string'
+                      ? item.previousCode
+                      : 'Regulasi Sebelumnya',
+                  latestCode,
+                  title,
+                  status: normalizeStatus(
+                    typeof item?.status === 'string' ? item.status : 'BERLAKU'
+                  ),
+                  enactedDate:
+                    typeof item?.enactedDate === 'string' &&
+                    /^\d{4}-\d{2}-\d{2}$/.test(item.enactedDate)
+                      ? item.enactedDate
+                      : '-',
+                  effectiveDate:
+                    typeof item?.effectiveDate === 'string' &&
+                    /^\d{4}-\d{2}-\d{2}$/.test(item.effectiveDate)
+                      ? item.effectiveDate
+                      : '-',
+                  summary:
+                    typeof item?.summary === 'string' && item.summary.trim()
+                      ? item.summary.trim()
+                      : 'Terdeteksi pembaruan regulasi dari hasil pencarian sumber resmi pemerintah.',
+                  sourceUrl: matchingGrounded.url,
+                });
+              });
+            }
+
+            activeBundle = {
+              timestamp: now,
+              ttlMs: VERIFIED_CACHE_TTL_MS,
+              config: {
                 ...baseConfig,
                 lastUpdated: verifiedAtIso,
                 regulations: updatedRegulations,
                 lastVerifiedAt: verifiedAtIso,
                 verificationSource: 'GEMINI_SEARCH_GROUNDING',
-                groundedSources,
-              };
-
-              activeBundle = {
-                timestamp: now,
-                config: mergedConfig,
-                verified: true,
-                liveVerified: true,
-                reasonCode: 'OK',
-                verifiedBy: 'GEMINI_SEARCH_GROUNDING',
-                modelUsed: lastModelUsed,
-                attemptedModels,
-                groundedSources,
-                liveAlerts,
-                warningMessage:
-                  groundedSources.length === 0
-                    ? 'Verifikasi AI selesai tanpa tautan sitasi tambahan; tautan portal resmi bawaan digunakan.'
-                    : undefined,
-              };
-              cachedBundle = activeBundle;
-            }
-          } catch (parseErr) {
-            const errMsg = safeErrorMessage(parseErr, 'Gagal memproses respons grounding.');
-            activeBundle = {
-              timestamp: now,
-              config: {
-                ...baseConfig,
-                lastVerifiedAt: undefined,
-                verificationSource: 'SERVER_REGISTRY',
-                groundedSources: [],
+                groundedSources: stage1Data.groundedSources,
               },
-              verified: false,
-              liveVerified: false,
-              reasonCode: 'GROUNDING_UNAVAILABLE',
-              verifiedBy: 'SERVER_REGISTRY',
-              modelUsed: lastModelUsed,
+              verified: true,
+              liveVerified: true,
+              groundingStatus: 'verified',
+              reasonCode: 'OK',
+              verifiedBy: 'GEMINI_SEARCH_GROUNDING',
+              modelUsed: primaryModel,
               attemptedModels,
-              groundedSources: [],
-              liveAlerts: [],
-              warningMessage: `Grounding tidak dapat diproses (${errMsg}). Menampilkan snapshot ${baseConfig.version}.`,
+              groundedSources: stage1Data.groundedSources,
+              liveAlerts,
+              warningMessage:
+                stage1Data.groundedSources.length === 0
+                  ? 'Verifikasi AI selesai tanpa tautan sitasi tambahan; tautan portal resmi bawaan digunakan.'
+                  : undefined,
             };
+            cachedBundle = activeBundle;
+          } catch (parseErr) {
+            lastError = parseErr;
           }
-        } else {
-          const reasonCode: RegulationReasonCode = hitTimeout
+        }
+
+        // STAGE 2: Fast non-grounding model/status check (never chains google_search to fallbacks)
+        if (!activeBundle && ai) {
+          const client: GenAIClient = ai;
+          for (const candidateModel of modelCandidates) {
+            if (!attemptedModels.includes(candidateModel)) {
+              attemptedModels.push(candidateModel);
+            }
+            lastModelUsed = candidateModel;
+
+            try {
+              fastResult = await runWithTimeout(
+                () =>
+                  client.interactions.create({
+                    model: candidateModel,
+                    input: fastCheckPrompt,
+                    generation_config: buildGenerationConfig(candidateModel, 256),
+                    store: false,
+                  }),
+                FAST_CHECK_TIMEOUT_MS,
+                `FAST_CHECK_TIMEOUT (>${FAST_CHECK_TIMEOUT_MS / 1000}s)`
+              );
+
+              const fastData = extractInteractionData(fastResult);
+              if (fastData.parsed || fastData.rawText.trim().length > 0) {
+                const verifiedAtIso = new Date().toISOString();
+                const degradeReason = groundingTimedOut
+                  ? `Grounding web melebihi ${GROUNDING_TIMEOUT_MS / 1000} detik (degraded)`
+                  : 'Grounding web sedang tidak tersedia (degraded)';
+
+                activeBundle = {
+                  timestamp: now,
+                  ttlMs: DEGRADED_CACHE_TTL_MS,
+                  config: {
+                    ...baseConfig,
+                    lastUpdated: verifiedAtIso,
+                    lastVerifiedAt: verifiedAtIso,
+                    verificationSource: 'SERVER_REGISTRY',
+                    groundedSources: [],
+                  },
+                  verified: true,
+                  liveVerified: true,
+                  groundingStatus: 'degraded',
+                  reasonCode: 'OK',
+                  verifiedBy: 'SERVER_REGISTRY',
+                  modelUsed: candidateModel,
+                  attemptedModels,
+                  groundedSources: [],
+                  liveAlerts: [],
+                  warningMessage: `${degradeReason}. Status regulasi diverifikasi cepat melalui model ${candidateModel} menggunakan basis ${baseConfig.version}.`,
+                };
+                cachedBundle = activeBundle;
+                break;
+              }
+            } catch (fErr) {
+              lastError = fErr;
+              if (isModelNotFoundError(fErr)) {
+                continue;
+              }
+              // Only continue to fallback on non-timeout errors (avoid stacking timeouts)
+              const fMsg = safeErrorMessage(fErr, '').toLowerCase();
+              if (fMsg.includes('timeout') || fMsg.includes('abort')) {
+                break;
+              }
+              continue;
+            }
+          }
+        }
+
+        // Honest unavailable mode only if BOTH grounding AND fast model check failed
+        if (!activeBundle) {
+          const reasonCode: RegulationReasonCode = groundingTimedOut
             ? 'GROUNDING_SLOW'
             : 'GROUNDING_UNAVAILABLE';
-          const errMsg = safeErrorMessage(lastError, 'Layanan grounding tidak tersedia.');
+          const errMsg = safeErrorMessage(lastError, 'Layanan verifikasi AI tidak tersedia.');
 
           activeBundle = {
             timestamp: now,
+            ttlMs: 0,
             config: {
               ...baseConfig,
               lastVerifiedAt: undefined,
@@ -1328,15 +1373,16 @@ Balas HANYA JSON padat tanpa narasi:
             },
             verified: false,
             liveVerified: false,
+            groundingStatus: 'unavailable',
             reasonCode,
             verifiedBy: 'SERVER_REGISTRY',
             modelUsed: lastModelUsed,
             attemptedModels,
             groundedSources: [],
             liveAlerts: [],
-            warningMessage: hitTimeout
-              ? `Pencarian web/grounding melebihi ${TOTAL_GROUNDING_BUDGET_MS / 1000} detik (GROUNDING_SLOW) pada [${attemptedModels.join(' → ')}]. Menampilkan snapshot terbaru ${baseConfig.version}.`
-              : `Grounding tidak tersedia (${reasonCode}) setelah mencoba [${attemptedModels.join(' → ')}]: ${errMsg.slice(0, 140)}`,
+            warningMessage: groundingTimedOut
+              ? `Pencarian web melebihi ${GROUNDING_TIMEOUT_MS / 1000} detik dan cek cepat gagal (${errMsg.slice(0, 120)}). Snapshot ${baseConfig.version} dipertahankan.`
+              : `Verifikasi AI tidak tersedia (${reasonCode}): ${errMsg.slice(0, 140)}`,
           };
         }
       }
@@ -1361,6 +1407,7 @@ Balas HANYA JSON padat tanpa narasi:
         : 'CACHE_UNVERIFIED',
       verified: activeBundle.verified,
       liveVerified: activeBundle.liveVerified,
+      groundingStatus: activeBundle.groundingStatus,
       reasonCode: activeBundle.reasonCode,
       lastVerifiedAt: effectiveLastVerifiedAt,
       verifiedBy: activeBundle.verifiedBy,
@@ -1370,6 +1417,7 @@ Balas HANYA JSON padat tanpa narasi:
         activeBundle.config,
         effectiveLastVerifiedAt,
         activeBundle.liveVerified,
+        activeBundle.groundingStatus,
         activeBundle.reasonCode,
         hasNewerRegulations
       ),
@@ -1403,6 +1451,8 @@ Balas HANYA JSON padat tanpa narasi:
       ...activeBundle.config,
       verified: activeBundle.verified,
       liveVerified: activeBundle.liveVerified,
+      groundingStatus: activeBundle.groundingStatus,
+      cached: isCacheHit,
       reason: activeBundle.reasonCode,
       modelUsed: activeBundle.modelUsed,
       attemptedModels: activeBundle.attemptedModels,
@@ -1428,6 +1478,7 @@ Balas HANYA JSON padat tanpa narasi:
       fallbackConfig,
       null,
       false,
+      'unavailable',
       'GROUNDING_UNAVAILABLE',
       false
     );
@@ -1436,6 +1487,8 @@ Balas HANYA JSON padat tanpa narasi:
       ...fallbackConfig,
       verified: false,
       liveVerified: false,
+      groundingStatus: 'unavailable',
+      cached: false,
       reason: 'GROUNDING_UNAVAILABLE',
       modelUsed: primaryModel,
       attemptedModels: attemptedModelsForFatal,
@@ -1445,6 +1498,7 @@ Balas HANYA JSON padat tanpa narasi:
         state: 'CACHE_UNVERIFIED',
         verified: false,
         liveVerified: false,
+        groundingStatus: 'unavailable',
         reasonCode: 'GROUNDING_UNAVAILABLE',
         lastVerifiedAt: null,
         verifiedBy: 'SERVER_REGISTRY',

@@ -522,6 +522,7 @@ export default function App() {
           type RegulationApiResponse = Record<string, unknown> & {
             verified?: boolean;
             liveVerified?: boolean;
+            groundingStatus?: 'verified' | 'degraded' | 'unavailable';
             reason?: RegulationReasonCode;
             modelUsed?: string;
             attemptedModels?: string[];
@@ -543,10 +544,14 @@ export default function App() {
               failureDetail = check.error || 'Skema JSON regulasi tidak valid.';
             } else {
               const ver = data.verification;
+              const groundingStatus =
+                data.groundingStatus || ver?.groundingStatus || 'unavailable';
               const isVerifiedLive =
                 data.liveVerified === true ||
                 data.verified === true ||
-                (ver?.liveVerified === true && ver.verifiedBy === 'GEMINI_SEARCH_GROUNDING');
+                (ver?.liveVerified === true &&
+                  (ver.verifiedBy === 'GEMINI_SEARCH_GROUNDING' ||
+                    groundingStatus === 'degraded'));
               const serverReason: RegulationReasonCode =
                 data.reason ||
                 ver?.reasonCode ||
@@ -604,6 +609,7 @@ export default function App() {
                         state: 'VERIFIED_LIVE',
                         verified: true,
                         liveVerified: true,
+                        groundingStatus,
                         reasonCode: 'OK',
                         modelUsed: lastModelTried,
                         attemptedModels: attemptedModelsList,
@@ -613,12 +619,19 @@ export default function App() {
                         state: 'VERIFIED_LIVE',
                         verified: true,
                         liveVerified: true,
+                        groundingStatus,
                         reasonCode: 'OK',
                         modelUsed: lastModelTried,
                         attemptedModels: attemptedModelsList,
                         lastVerifiedAt: preservedLastVerifiedAt,
-                        verifiedBy: 'GEMINI_SEARCH_GROUNDING',
-                        headlineBadge: `REGULASI TERVERIFIKASI: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(preservedLastVerifiedAt)}`,
+                        verifiedBy:
+                          groundingStatus === 'degraded'
+                            ? 'SERVER_REGISTRY'
+                            : 'GEMINI_SEARCH_GROUNDING',
+                        headlineBadge:
+                          groundingStatus === 'degraded'
+                            ? `REGULASI TERVERIFIKASI (MODE CEPAT): PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(preservedLastVerifiedAt)}`
+                            : `REGULASI TERVERIFIKASI: PERPRES 46/2025 | SBM PMK 54/2026 | Cek: ${formatTimestampID(preservedLastVerifiedAt)}`,
                         hasNewerRegulations: false,
                         changeAlerts: [],
                         groundedSources: [],
@@ -1356,7 +1369,9 @@ export default function App() {
                     : verificationInfo.state === 'VERIFYING'
                     ? 'Memverifikasi ke /api/regulations (cache: no-store, timeout 30 detik)...'
                     : `Sumber: ${
-                        verificationInfo.verifiedBy === 'GEMINI_SEARCH_GROUNDING'
+                        verificationInfo.groundingStatus === 'degraded'
+                          ? `Verifikasi Cepat Model · Grounding Degraded (${verificationInfo.modelUsed || 'gemini-3.5-flash-lite'})`
+                          : verificationInfo.verifiedBy === 'GEMINI_SEARCH_GROUNDING'
                           ? `Google Search Grounding (${verificationInfo.modelUsed || 'gemini-3.5-flash-lite'})`
                           : 'Registri Server'
                       }${

@@ -66,10 +66,13 @@ export type RegulationReasonCode =
   | `HTTP_${number}`
   | 'CUSTOM_OVERRIDE';
 
+export type GroundingStatus = 'verified' | 'degraded' | 'unavailable';
+
 export interface RegulationVerificationInfo {
   state: RegulationVerificationState;
   verified?: boolean;
   liveVerified?: boolean;
+  groundingStatus?: GroundingStatus;
   reasonCode?: RegulationReasonCode;
   attemptedModels?: string[];
   lastVerifiedAt: string | null;
